@@ -129,7 +129,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div className="p-3 rounded-md bg-[#331b1a] border border-[#f87171]/40 text-xs text-[#fecaca]">
                   <strong className="text-[#fca5a5] block mb-0.5">Ranked Ban Active</strong>
                   {session.profile.banReason ||
-                    'Banned for 5 minutes of AFK inactivity in a Ranked match.'}
+                    'This account has been banned from Ranked play by an administrator.'}
                 </div>
               )}
 

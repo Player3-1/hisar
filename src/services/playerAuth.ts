@@ -180,15 +180,13 @@ export async function loginPlayerAccount(
     profile: mapPlayerDoc(playerSnap.id, playerSnap.data() as Record<string, unknown>),
   };
 
-  // Sync any offline server-side AFK ban or pending ranked settlement
+  // Sync any pending offline ranked match settlements
   try {
     const res = await fetch(
       `/api/ranked/player-state?usernameKey=${encodeURIComponent(usernameKey)}`
     );
     if (res.ok) {
       const serverInfo = (await res.json()) as {
-        banned?: boolean;
-        banReason?: string;
         pendingSettlements?: { outcome: 'win' | 'loss' | 'draw'; eloDelta: number }[];
       };
       if (serverInfo.pendingSettlements && serverInfo.pendingSettlements.length > 0) {
@@ -200,12 +198,6 @@ export async function loginPlayerAccount(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ usernameKey }),
         });
-      }
-      if (serverInfo.banned && !session.profile.banned) {
-        session = await recordAfkBan(
-          session,
-          serverInfo.banReason || 'Banned for 5 minutes of AFK inactivity in Ranked.'
-        );
       }
     }
   } catch {

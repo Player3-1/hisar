@@ -23,7 +23,8 @@ import { RankedArena } from './components/RankedArena';
 import { RulesModal } from './components/RulesModal';
 import { SettingsModal } from './components/SettingsModal';
 import { PanelTab, SidePanel } from './components/SidePanel';
-import { BOT_PROFILES, chooseBotMove } from './engine/bot';
+import { BOT_PROFILES, chooseBotMove, chooseBotMoveForElo } from './engine/bot';
+import { reconstructMatchHistory } from './engine/analysis';
 import { TACTICAL_PUZZLES } from './engine/puzzles';
 import {
   BOARD_THEMES,
@@ -50,10 +51,25 @@ import {
 } from './firebase';
 import { loadSavedMatches, savePlayedMatch, toCompactMoves } from './services/matchHistory';
 import {
-  recordAfkBan,
   recordRankedResult,
   recordSolvedPuzzle,
 } from './services/playerAuth';
+import {
+  QUEUE_HEARTBEAT_MS,
+  expireRankedRoomIfNeeded,
+  findActiveRoomForPlayer,
+  getOpponentFromRoom,
+  getPlayerSideInRoom,
+  heartbeatRankedQueue,
+  joinRankedQueueAndTryMatch,
+  leaveRankedQueue,
+  resignRankedRoom,
+  startRankedBotMatch,
+  subscribeLobbyStats,
+  subscribeOwnQueueDoc,
+  subscribeRankedRoom,
+  submitRankedMove,
+} from './services/rankedMultiplayer';
 import {
   BoardThemeId,
   BotId,
@@ -136,8 +152,7 @@ export default function App() {
     activeTurn: Side;
   } | null>(null);
   const [afkDeadlineAt, setAfkDeadlineAt] = useState<number | null>(null);
-  const [afkRemainingSec, setAfkRemainingSec] = useState<number | null>(null);
-  const [socketConnected, setSocketConnected] = useState<boolean>(false);
+  const [socketConnected, setSocketConnected] = useState<boolean>(true);
   const [rankedQueueState, setRankedQueueState] = useState<RankedQueueState>({
     inQueue: false,
     queueCount: 0,
@@ -145,7 +160,11 @@ export default function App() {
     botFallbackAt: null,
   });
   const [rankedNotice, setRankedNotice] = useState<string | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const settledRoomIdsRef = useRef<Set<string>>(new Set());
+  const enteredRoomIdRef = useRef<string | null>(null);
+  const botMoveKeyRef = useRef<string | null>(null);
+  const expirySentKeyRef = useRef<string | null>(null);
+  const rankedMoveBusyRef = useRef<boolean>(false);
 
   // Puzzle Mode State
   const [activePuzzleIndex, setActivePuzzleIndex] = useState<number>(0);
@@ -370,100 +389,123 @@ export default function App() {
     return () => unsubOpenings();
   }, []);
 
-  // Real-time Ranked Multiplayer WebSocket Connection
+  // Real-time Ranked Lobby Counts (shared across all devices & instances via Firestore)
   useEffect(() => {
-    let closedByCleanup = false;
-    let reconnectTimer: number | null = null;
+    if (workspaceView !== 'ranked' && !rankedQueueState.inQueue) return;
+    setSocketConnected(true);
+    const unsub = subscribeLobbyStats(
+      (stats) => {
+        setRankedQueueState((prev) => ({
+          ...prev,
+          queueCount: stats.queueCount,
+          activeMatchesCount: stats.activeMatchesCount,
+        }));
+      },
+      (ready) => {
+        setSocketConnected(ready);
+      }
+    );
+    return () => unsub();
+  }, [workspaceView, rankedQueueState.inQueue]);
 
-    const connect = () => {
-      if (closedByCleanup) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/ranked`);
-      wsRef.current = ws;
+  // Auto-reconnect if signed-in player already has an active Ranked match
+  useEffect(() => {
+    const usernameKey = playerSession?.profile.usernameKey;
+    if (!usernameKey || rankedMatchId) return;
+    let cancelled = false;
+    findActiveRoomForPlayer(usernameKey).then((roomId) => {
+      if (cancelled || !roomId || settledRoomIdsRef.current.has(roomId)) return;
+      setRankedMatchId(roomId);
+      rankedMatchIdRef.current = roomId;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [playerSession?.profile.usernameKey, rankedMatchId]);
 
-      ws.onopen = () => {
-        setSocketConnected(true);
-        if (playerSessionRef.current) {
-          ws.send(
-            JSON.stringify({
-              type: 'ranked:identify',
-              usernameKey: playerSessionRef.current.profile.usernameKey,
-            })
-          );
-        }
-      };
+  // Ranked Queue Pairing Listener, Heartbeat & 6s Ranked Bot Fallback
+  useEffect(() => {
+    if (!rankedQueueState.inQueue || !playerSession) return;
+    const curSession = playerSession;
+    let cancelled = false;
 
-      ws.onmessage = (event) => {
-        let msg: Record<string, unknown>;
+    const handlePaired = (roomId: string) => {
+      if (cancelled || settledRoomIdsRef.current.has(roomId)) return;
+      setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
+      setRankedNotice(null);
+      setRankedMatchId(roomId);
+      rankedMatchIdRef.current = roomId;
+      leaveRankedQueue(curSession).catch(() => {});
+    };
+
+    const unsubQueue = subscribeOwnQueueDoc(curSession.profile.usernameKey, handlePaired);
+
+    const heartbeatTimer = window.setInterval(() => {
+      heartbeatRankedQueue(curSession).catch(() => {});
+    }, QUEUE_HEARTBEAT_MS);
+
+    let fallbackTimer: number | null = null;
+    if (rankedQueueState.botFallbackAt !== null && rankedQueueState.botFallbackAt !== undefined) {
+      const waitMs = Math.max(0, rankedQueueState.botFallbackAt - Date.now());
+      fallbackTimer = window.setTimeout(async () => {
+        if (cancelled) return;
         try {
-          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'ranked:queue_status') {
-          setRankedQueueState((prev) => ({
-            ...prev,
-            queueCount: typeof msg.queueCount === 'number' ? msg.queueCount : prev.queueCount,
-            activeMatchesCount:
-              typeof msg.activeMatchesCount === 'number'
-                ? msg.activeMatchesCount
-                : prev.activeMatchesCount,
-          }));
-          return;
-        }
-
-        if (msg.type === 'ranked:queued') {
-          setRankedNotice(null);
-          setRankedQueueState((prev) => ({
-            ...prev,
-            inQueue: true,
-            queueCount: typeof msg.queueCount === 'number' ? msg.queueCount : prev.queueCount,
-            botFallbackAt: typeof msg.botFallbackAt === 'number' ? msg.botFallbackAt : null,
-          }));
-          return;
-        }
-
-        if (msg.type === 'ranked:banned') {
-          const reason =
-            typeof msg.reason === 'string'
-              ? msg.reason
-              : 'Banned for 5 minutes of AFK inactivity.';
-          setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
-          setRankedNotice(reason);
-          if (playerSessionRef.current && !playerSessionRef.current.profile.banned) {
-            recordAfkBan(playerSessionRef.current, reason)
-              .then((updated) => setPlayerSession(updated))
-              .catch(() => {});
+          const roomId = await startRankedBotMatch(curSession);
+          handlePaired(roomId);
+        } catch (err) {
+          if (!cancelled) {
+            setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
+            setRankedNotice(
+              err instanceof Error ? err.message : 'Failed to start Ranked Bot match.'
+            );
           }
-          return;
         }
+      }, waitMs);
+    }
 
-        if (msg.type === 'ranked:error') {
-          setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
-          if (typeof msg.message === 'string') {
-            setRankedNotice(msg.message);
-          }
-          return;
-        }
+    return () => {
+      cancelled = true;
+      unsubQueue();
+      window.clearInterval(heartbeatTimer);
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+    };
+  }, [
+    rankedQueueState.inQueue,
+    rankedQueueState.botFallbackAt,
+    playerSession?.profile.usernameKey,
+    playerSession?.passHash,
+  ]);
 
-        if (msg.type === 'ranked:match_sync') {
-          const matchId = String(msg.matchId);
-          const yourSide = msg.yourSide as Side;
-          const opp = msg.opponent as RankedOpponent;
-          const syncedHistory = Array.isArray(msg.history) ? (msg.history as MoveRecord[]) : [];
-          const nextTurn = msg.turn as Side;
-          const deadline = typeof msg.afkDeadlineAt === 'number' ? msg.afkDeadlineAt : null;
-          const lightTimeMs = typeof msg.lightTimeMs === 'number' ? msg.lightTimeMs : 300000;
-          const darkTimeMs = typeof msg.darkTimeMs === 'number' ? msg.darkTimeMs : 300000;
-          const turnStartedAt =
-            typeof msg.turnStartedAt === 'number' ? msg.turnStartedAt : Date.now();
-          const elapsed = Math.max(0, Date.now() - turnStartedAt);
-          const curLightMs = nextTurn === 'light' ? Math.max(0, lightTimeMs - elapsed) : lightTimeMs;
-          const curDarkMs = nextTurn === 'dark' ? Math.max(0, darkTimeMs - elapsed) : darkTimeMs;
+  // Real-time Active Ranked Room Synchronization (PvP & Ranked Bots)
+  useEffect(() => {
+    if (!rankedMatchId || !playerSession) return;
+    const curSession = playerSession;
+    const activeRoomId = rankedMatchId;
+    let botTimer: number | null = null;
+    let cancelled = false;
 
-          setRankedMatchId(matchId);
-          rankedMatchIdRef.current = matchId;
+    const unsubRoom = subscribeRankedRoom(
+      activeRoomId,
+      (room) => {
+        if (cancelled) return;
+        const yourSide = getPlayerSideInRoom(room, curSession.profile.usernameKey);
+        if (!yourSide) return;
+
+        const syncedHistory = reconstructMatchHistory(room.moves);
+        const opp = getOpponentFromRoom(room, yourSide);
+        const isFirstEntry = enteredRoomIdRef.current !== room.id;
+        const prevLen = historyRef.current.length;
+
+        const elapsed = Math.max(0, Date.now() - room.turnStartedAtMs);
+        const curLightMs =
+          room.turn === 'light' ? Math.max(0, room.lightTimeMs - elapsed) : room.lightTimeMs;
+        const curDarkMs =
+          room.turn === 'dark' ? Math.max(0, room.darkTimeMs - elapsed) : room.darkTimeMs;
+
+        if (isFirstEntry) {
+          enteredRoomIdRef.current = room.id;
+          botMoveKeyRef.current = null;
+          expirySentKeyRef.current = null;
           setGameMode('ranked');
           setWorkspaceView('play');
           setActiveTab('moves');
@@ -471,88 +513,59 @@ export default function App() {
           setPlayerSide(yourSide);
           setFlipped(yourSide === 'dark');
           setTimeControl(300);
-          setLightTime(Math.ceil(curLightMs / 1000));
-          setDarkTime(Math.ceil(curDarkMs / 1000));
-          setRankedClockState({
-            lightTimeMs,
-            darkTimeMs,
-            turnStartedAt,
-            activeTurn: nextTurn,
-          });
-          setHistory(syncedHistory);
-          setViewIndex(syncedHistory.length - 1);
-          setTurn(nextTurn);
           setSelected(null);
           setPendingPromotion(null);
           setHintMove(null);
           setGameResult(null);
           setShowEndModal(false);
           setIsBotThinking(false);
-          setAfkDeadlineAt(deadline);
-          setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
           setRankedNotice(null);
-          return;
-        }
-
-        if (msg.type === 'ranked:move_applied') {
-          if (msg.matchId !== rankedMatchIdRef.current) return;
-          const record = msg.record as MoveRecord;
-          const nextTurn = msg.turn as Side;
-          const deadline = typeof msg.afkDeadlineAt === 'number' ? msg.afkDeadlineAt : null;
-          const moveCount = typeof msg.moveCount === 'number' ? msg.moveCount : null;
-          const lightTimeMs = typeof msg.lightTimeMs === 'number' ? msg.lightTimeMs : 300000;
-          const darkTimeMs = typeof msg.darkTimeMs === 'number' ? msg.darkTimeMs : 300000;
-          const turnStartedAt =
-            typeof msg.turnStartedAt === 'number' ? msg.turnStartedAt : Date.now();
-
-          setHistory((prev) => {
-            if (moveCount !== null && prev.length >= moveCount) return prev;
-            return [...prev, record];
-          });
-          if (moveCount !== null) {
-            setViewIndex(moveCount - 1);
-          }
-          setTurn(nextTurn);
-          setRankedClockState({
-            lightTimeMs,
-            darkTimeMs,
-            turnStartedAt,
-            activeTurn: nextTurn,
-          });
-          setLightTime(Math.ceil(lightTimeMs / 1000));
-          setDarkTime(Math.ceil(darkTimeMs / 1000));
-          setAfkDeadlineAt(deadline);
-          setSelected(null);
-          setPendingPromotion(null);
-
-          if (record.move.promotion) soundFX.playPromote();
-          else if (record.move.captured || (record.move.capturedList?.length ?? 0) > 0)
+          setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
+        } else if (syncedHistory.length > prevLen) {
+          const lastRec = syncedHistory[syncedHistory.length - 1];
+          if (lastRec.move.promotion) soundFX.playPromote();
+          else if (lastRec.move.captured || (lastRec.move.capturedList?.length ?? 0) > 0)
             soundFX.playCapture();
           else soundFX.playMove();
-          return;
-        }
-
-        if (msg.type === 'ranked:match_ended') {
-          if (rankedMatchIdRef.current && msg.matchId !== rankedMatchIdRef.current) return;
-          const endedHistory = Array.isArray(msg.history) ? (msg.history as MoveRecord[]) : [];
-          const winner = msg.winner as Side | 'draw';
-          const reason = msg.reason as GameEndReason;
-          const message = typeof msg.message === 'string' ? msg.message : 'Match ended.';
-          const outcome = msg.outcome as 'win' | 'loss' | 'draw';
-          const eloDelta = typeof msg.eloDelta === 'number' ? msg.eloDelta : 0;
-          const newElo = typeof msg.newElo === 'number' ? msg.newElo : undefined;
-          const wasBanned = msg.banned === true;
-          const banReason = typeof msg.banReason === 'string' ? msg.banReason : '';
-
-          setHistory(endedHistory);
-          setViewIndex(endedHistory.length - 1);
-          setRankedClockState(null);
-          setAfkDeadlineAt(null);
-          setAfkRemainingSec(null);
-          setRankedMatchId(null);
-          rankedMatchIdRef.current = null;
           setSelected(null);
           setPendingPromotion(null);
+        }
+
+        setHistory(syncedHistory);
+        setViewIndex(syncedHistory.length - 1);
+        setTurn(room.turn);
+        setLightTime(Math.ceil(curLightMs / 1000));
+        setDarkTime(Math.ceil(curDarkMs / 1000));
+        setRankedClockState({
+          lightTimeMs: room.lightTimeMs,
+          darkTimeMs: room.darkTimeMs,
+          turnStartedAt: room.turnStartedAtMs,
+          activeTurn: room.turn,
+        });
+        setAfkDeadlineAt(room.afkDeadlineAtMs);
+
+        if (room.status === 'ended') {
+          if (settledRoomIdsRef.current.has(room.id)) return;
+          settledRoomIdsRef.current.add(room.id);
+
+          const winner = (room.winner || 'draw') as Side | 'draw';
+          const reason = (room.reason || 'berabere') as GameEndReason;
+          const message = room.message || 'Match ended.';
+          const outcome: 'win' | 'loss' | 'draw' =
+            winner === 'draw' ? 'draw' : winner === yourSide ? 'win' : 'loss';
+          const eloDelta = yourSide === 'light' ? room.lightDelta : room.darkDelta;
+          const selfStartElo = yourSide === 'light' ? room.lightElo : room.darkElo;
+          const newElo = Math.max(0, selfStartElo + eloDelta);
+
+          setRankedClockState(null);
+          setAfkDeadlineAt(null);
+          setRankedMatchId(null);
+          rankedMatchIdRef.current = null;
+          enteredRoomIdRef.current = null;
+          botMoveKeyRef.current = null;
+          setSelected(null);
+          setPendingPromotion(null);
+          setIsBotThinking(false);
 
           if (outcome === 'win') soundFX.playVictory();
           else soundFX.playDefeat();
@@ -569,60 +582,70 @@ export default function App() {
           archiveCompletedMatch({
             winner,
             reason,
-            finalHistory: endedHistory,
+            finalHistory: syncedHistory,
             modeOverride: 'ranked',
+            sideOverride: yourSide,
+            opponentOverride: opp,
           });
 
           if (playerSessionRef.current) {
-            const curSession = playerSessionRef.current;
-            recordRankedResult(
-              curSession,
-              outcome,
-              eloDelta,
-              wasBanned ? { banned: true, banReason } : undefined
-            )
+            recordRankedResult(playerSessionRef.current, outcome, eloDelta)
               .then((updated) => {
                 setPlayerSession(updated);
-                return fetch('/api/ranked/ack-pending', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ usernameKey: curSession.profile.usernameKey }),
-                });
               })
               .catch(() => {});
           }
+          return;
         }
-      };
 
-      ws.onclose = () => {
-        setSocketConnected(false);
-        setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
-        if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 2000);
+        // If this is a Ranked Bot match and it is the bot's turn, commit the bot's move safely
+        const turnIsBot = room.turn === 'light' ? room.lightIsBot : room.darkIsBot;
+        if (turnIsBot) {
+          const moveKey = `${room.id}:${room.moves.length}`;
+          if (botMoveKeyRef.current !== moveKey) {
+            botMoveKeyRef.current = moveKey;
+            setIsBotThinking(true);
+            const targetElo = room.turn === 'light' ? room.lightElo : room.darkElo;
+            const delayMs =
+              targetElo < 650 ? 450 : targetElo < 1150 ? 600 : targetElo < 1600 ? 750 : 900;
+            const currentBoard =
+              syncedHistory.length > 0
+                ? syncedHistory[syncedHistory.length - 1].boardAfter
+                : initialBoard;
+            botTimer = window.setTimeout(() => {
+              if (cancelled) return;
+              const botMove = chooseBotMoveForElo(currentBoard, room.turn, targetElo);
+              setIsBotThinking(false);
+              if (botMove) {
+                submitRankedMove(curSession, room.id, botMove, room.moves.length, true).catch(
+                  () => {
+                    botMoveKeyRef.current = null;
+                  }
+                );
+              }
+            }, delayMs);
+          }
+        } else {
+          setIsBotThinking(false);
         }
-      };
-    };
-
-    connect();
+      },
+      () => {
+        setRankedNotice('Connection issue syncing Ranked match. Retrying...');
+      }
+    );
 
     return () => {
-      closedByCleanup = true;
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      cancelled = true;
+      unsubRoom();
+      if (botTimer !== null) window.clearTimeout(botTimer);
     };
-  }, []);
-
-  useEffect(() => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN && playerSession) {
-      ws.send(
-        JSON.stringify({
-          type: 'ranked:identify',
-          usernameKey: playerSession.profile.usernameKey,
-        })
-      );
-    }
-  }, [playerSession?.profile.usernameKey]);
+  }, [
+    rankedMatchId,
+    playerSession?.profile.usernameKey,
+    playerSession?.passHash,
+    archiveCompletedMatch,
+    initialBoard,
+  ]);
 
   if (firestoreFatalError) {
     throw firestoreFatalError;
@@ -754,22 +777,20 @@ export default function App() {
 
   const sendRankedMove = useCallback(
     (move: Move) => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN || !rankedMatchId) {
-        setRankedNotice('Reconnecting to Ranked server...');
+      const curSession = playerSessionRef.current;
+      if (!curSession || !rankedMatchId || rankedMoveBusyRef.current) {
         return;
       }
-      ws.send(
-        JSON.stringify({
-          type: 'ranked:move',
-          matchId: rankedMatchId,
-          from: move.from,
-          to: move.to,
-          promotion: move.promotion,
-        })
-      );
+      rankedMoveBusyRef.current = true;
       setSelected(null);
       setPendingPromotion(null);
+      submitRankedMove(curSession, rankedMatchId, move, historyRef.current.length, false)
+        .catch(() => {
+          setRankedNotice('Could not submit move. Please try again.');
+        })
+        .finally(() => {
+          rankedMoveBusyRef.current = false;
+        });
     },
     [rankedMatchId]
   );
@@ -886,25 +907,12 @@ export default function App() {
     workspaceView,
   ]);
 
-  // 5-Minute AFK Countdown Display for Ranked Matches
-  useEffect(() => {
-    if (gameMode !== 'ranked' || gameResult !== null || afkDeadlineAt === null) {
-      setAfkRemainingSec(null);
-      return;
-    }
-    const update = () => {
-      setAfkRemainingSec(Math.max(0, Math.ceil((afkDeadlineAt - Date.now()) / 1000)));
-    };
-    update();
-    const interval = window.setInterval(update, 1000);
-    return () => window.clearInterval(interval);
-  }, [afkDeadlineAt, gameMode, gameResult]);
-
-  // Live Ranked 5-Minute Clock Display (authoritative clock runs on server)
+  // Live Ranked 5-Minute Clock Display & Timeout Enforcement
   useEffect(() => {
     if (gameMode !== 'ranked' || rankedClockState === null || gameResult !== null) return;
     const syncClock = () => {
-      const elapsed = Math.max(0, Date.now() - rankedClockState.turnStartedAt);
+      const now = Date.now();
+      const elapsed = Math.max(0, now - rankedClockState.turnStartedAt);
       const curLightMs =
         rankedClockState.activeTurn === 'light'
           ? Math.max(0, rankedClockState.lightTimeMs - elapsed)
@@ -915,6 +923,15 @@ export default function App() {
           : rankedClockState.darkTimeMs;
       setLightTime(Math.ceil(curLightMs / 1000));
       setDarkTime(Math.ceil(curDarkMs / 1000));
+
+      const activeMs = rankedClockState.activeTurn === 'light' ? curLightMs : curDarkMs;
+      if (activeMs <= 0 && rankedMatchIdRef.current && playerSessionRef.current) {
+        const expKey = `${rankedMatchIdRef.current}:${rankedClockState.turnStartedAt}`;
+        if (expirySentKeyRef.current !== expKey) {
+          expirySentKeyRef.current = expKey;
+          expireRankedRoomIfNeeded(playerSessionRef.current, rankedMatchIdRef.current).catch(() => {});
+        }
+      }
     };
     syncClock();
     const interval = window.setInterval(syncClock, 250);
@@ -986,6 +1003,9 @@ export default function App() {
       setSelectedBot(opts.botId);
       setRankedOpponent(null);
       setRankedMatchId(null);
+      rankedMatchIdRef.current = null;
+      enteredRoomIdRef.current = null;
+      botMoveKeyRef.current = null;
       setRankedClockState(null);
       setAfkDeadlineAt(null);
       setPlayerSidePref(opts.sidePref);
@@ -1008,7 +1028,7 @@ export default function App() {
   );
 
   const handleJoinRankedQueue = useCallback(
-    (opts?: { allowBots?: boolean; immediateBot?: boolean }) => {
+    async (opts?: { allowBots?: boolean; immediateBot?: boolean }) => {
       if (!playerSession) {
         setWorkspaceView('ranked');
         return;
@@ -1019,32 +1039,42 @@ export default function App() {
         );
         return;
       }
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        setRankedNotice('Connecting to Ranked server...');
-        return;
-      }
       setRankedNotice(null);
-      ws.send(
-        JSON.stringify({
-          type: 'ranked:join_queue',
-          usernameKey: playerSession.profile.usernameKey,
-          username: playerSession.profile.username,
-          elo: playerSession.profile.elo,
-          allowBots: opts?.allowBots ?? true,
-          immediateBot: opts?.immediateBot ?? false,
-        })
-      );
+      const allowBots = opts?.allowBots ?? true;
+      const immediateBot = opts?.immediateBot ?? false;
+
+      try {
+        const res = await joinRankedQueueAndTryMatch(playerSession, {
+          allowBots,
+          immediateBot,
+        });
+        if (res.type === 'matched') {
+          setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
+          setRankedMatchId(res.roomId);
+          rankedMatchIdRef.current = res.roomId;
+          leaveRankedQueue(playerSession).catch(() => {});
+        } else {
+          setRankedQueueState((prev) => ({
+            ...prev,
+            inQueue: true,
+            botFallbackAt: res.botFallbackAt,
+          }));
+        }
+      } catch (err) {
+        setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
+        setRankedNotice(
+          err instanceof Error ? err.message : 'Failed to enter Ranked queue. Please try again.'
+        );
+      }
     },
     [playerSession]
   );
 
   const handleLeaveRankedQueue = useCallback(() => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'ranked:leave_queue' }));
-    }
     setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
+    if (playerSessionRef.current) {
+      leaveRankedQueue(playerSessionRef.current).catch(() => {});
+    }
   }, []);
 
   const handleRequestHint = useCallback(() => {
@@ -1104,9 +1134,10 @@ export default function App() {
   const handleResign = () => {
     if (gameResult !== null) return;
     if (gameMode === 'ranked' && rankedMatchId) {
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'ranked:resign', matchId: rankedMatchId }));
+      if (playerSessionRef.current) {
+        resignRankedRoom(playerSessionRef.current, rankedMatchId).catch(() => {
+          setRankedNotice('Failed to resign match. Please try again.');
+        });
       }
       return;
     }
@@ -1621,7 +1652,6 @@ export default function App() {
               hintMove={hintMove}
               canHint={canInteract}
               isRanked={gameMode === 'ranked'}
-              afkRemainingSec={gameMode === 'ranked' ? afkRemainingSec : null}
               onToggleTutorial={() => setTutorialEnabled((v) => !v)}
               onRequestHint={handleRequestHint}
             />
@@ -1638,6 +1668,10 @@ export default function App() {
             }}
             onSignOut={() => {
               handleLeaveRankedQueue();
+              setRankedMatchId(null);
+              rankedMatchIdRef.current = null;
+              enteredRoomIdRef.current = null;
+              botMoveKeyRef.current = null;
               setPlayerSession(null);
             }}
             onJoinQueue={handleJoinRankedQueue}

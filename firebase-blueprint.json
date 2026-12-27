@@ -232,6 +232,223 @@
         "moves",
         "createdAt"
       ]
+    },
+    "RankedQueueEntry": {
+      "title": "RankedQueueEntry",
+      "description": "Active player waiting in the global Firestore ranked matchmaking queue.",
+      "type": "object",
+      "properties": {
+        "usernameKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Normalized usernameKey matching the document ID."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "description": "Display username of the queued player."
+        },
+        "elo": {
+          "type": "integer",
+          "description": "Current ranked Elo rating (0..4000)."
+        },
+        "allowBots": {
+          "type": "boolean",
+          "description": "Whether this player accepts a Ranked Bot fallback after waiting."
+        },
+        "joinedAtMs": {
+          "type": "integer",
+          "description": "Epoch timestamp in milliseconds when the player entered the queue."
+        },
+        "heartbeatAtMs": {
+          "type": "integer",
+          "description": "Epoch timestamp in milliseconds of the last active client heartbeat."
+        },
+        "activeRoomId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Empty string while waiting, or the matched rankedRooms document ID once paired."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest queue entry update."
+        }
+      },
+      "required": [
+        "usernameKey",
+        "username",
+        "elo",
+        "allowBots",
+        "joinedAtMs",
+        "heartbeatAtMs",
+        "activeRoomId",
+        "updatedAt"
+      ]
+    },
+    "RankedRoom": {
+      "title": "RankedRoom",
+      "description": "Shared live ranked multiplayer match state synchronized across all devices and instances via Firestore.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["active", "ended"],
+          "maxLength": 16,
+          "description": "Whether the match is currently active or finished."
+        },
+        "lightKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Normalized usernameKey (or bot key) for the White player."
+        },
+        "lightName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display name of the White player."
+        },
+        "lightElo": {
+          "type": "integer",
+          "description": "White rating when the match started (0..4000)."
+        },
+        "lightIsBot": {
+          "type": "boolean",
+          "description": "Whether White is controlled by a Ranked Bot."
+        },
+        "lightAvatarId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9-]+$",
+          "description": "Avatar identifier for the White player."
+        },
+        "darkKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Normalized usernameKey (or bot key) for the Black player."
+        },
+        "darkName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display name of the Black player."
+        },
+        "darkElo": {
+          "type": "integer",
+          "description": "Black rating when the match started (0..4000)."
+        },
+        "darkIsBot": {
+          "type": "boolean",
+          "description": "Whether Black is controlled by a Ranked Bot."
+        },
+        "darkAvatarId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9-]+$",
+          "description": "Avatar identifier for the Black player."
+        },
+        "turn": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "maxLength": 8,
+          "description": "Side currently to move."
+        },
+        "moves": {
+          "type": "array",
+          "description": "Ordered list (0..160) of compact moves ({ from, to, promotion? })."
+        },
+        "lightTimeMs": {
+          "type": "integer",
+          "description": "Remaining clock for White in milliseconds (0..300000)."
+        },
+        "darkTimeMs": {
+          "type": "integer",
+          "description": "Remaining clock for Black in milliseconds (0..300000)."
+        },
+        "turnStartedAtMs": {
+          "type": "integer",
+          "description": "Epoch timestamp in milliseconds when the current turn started."
+        },
+        "afkDeadlineAtMs": {
+          "type": "integer",
+          "description": "Epoch timestamp in milliseconds when the current turn triggers AFK ban."
+        },
+        "winner": {
+          "type": "string",
+          "enum": ["", "light", "dark", "draw"],
+          "maxLength": 8,
+          "description": "Empty while active, or winning side / draw once ended."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Empty while active, or termination reason code once ended."
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Human-readable end-of-match summary message."
+        },
+        "afkKey": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "usernameKey of the player banned for AFK, or empty string."
+        },
+        "lightDelta": {
+          "type": "integer",
+          "description": "Elo delta awarded to White (-60..60)."
+        },
+        "darkDelta": {
+          "type": "integer",
+          "description": "Elo delta awarded to Black (-60..60)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest move or status update."
+        }
+      },
+      "required": [
+        "status",
+        "lightKey",
+        "lightName",
+        "lightElo",
+        "lightIsBot",
+        "lightAvatarId",
+        "darkKey",
+        "darkName",
+        "darkElo",
+        "darkIsBot",
+        "darkAvatarId",
+        "turn",
+        "moves",
+        "lightTimeMs",
+        "darkTimeMs",
+        "turnStartedAtMs",
+        "afkDeadlineAtMs",
+        "winner",
+        "reason",
+        "message",
+        "afkKey",
+        "lightDelta",
+        "darkDelta",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -270,6 +487,18 @@
         "$ref": "#/entities/Match"
       },
       "description": "Immutable completed match logs saved atomically with playerProofs for Match Review."
+    },
+    "/rankedQueue/{usernameKey}": {
+      "schema": {
+        "$ref": "#/entities/RankedQueueEntry"
+      },
+      "description": "Live ranked matchmaking queue shared across all devices and instances."
+    },
+    "/rankedRooms/{roomId}": {
+      "schema": {
+        "$ref": "#/entities/RankedRoom"
+      },
+      "description": "Live ranked multiplayer match rooms synchronized via Firestore snapshots and transactions."
     }
   }
 }

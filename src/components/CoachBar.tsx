@@ -11,16 +11,8 @@ interface CoachBarProps {
   hintMove: Move | null;
   canHint: boolean;
   isRanked?: boolean;
-  afkRemainingSec?: number | null;
   onToggleTutorial: () => void;
   onRequestHint: () => void;
-}
-
-function formatAfkTimer(sec: number): string {
-  const clamped = Math.max(0, Math.floor(sec));
-  const mins = Math.floor(clamped / 60);
-  const rem = clamped % 60;
-  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
 export const CoachBar: React.FC<CoachBarProps> = ({
@@ -30,7 +22,6 @@ export const CoachBar: React.FC<CoachBarProps> = ({
   hintMove,
   canHint,
   isRanked = false,
-  afkRemainingSec = null,
   onToggleTutorial,
   onRequestHint,
 }) => {
@@ -89,22 +80,10 @@ export const CoachBar: React.FC<CoachBarProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#e2dfd7] tabular-nums">
               <span>{isRanked ? 'Live Ranked Match' : 'Coach Guide'}</span>
-              {isRanked && afkRemainingSec !== null && (
-                <>
-                  <span aria-hidden="true" className="text-[#7c7972]">·</span>
-                  <span
-                    className={`font-mono ${
-                      afkRemainingSec <= 60 ? 'text-[#f87171]' : 'text-[#9e9b93]'
-                    }`}
-                  >
-                    AFK ban in {formatAfkTimer(afkRemainingSec)}
-                  </span>
-                </>
-              )}
             </div>
             <p className="text-xs text-[#9e9b93] mt-0.5 leading-snug">
               {isRanked
-                ? 'No match clock · Random sides. Moving within 5 minutes prevents an automatic AFK ban.'
+                ? '5-minute match clock per side · Colors assigned randomly.'
                 : tutorialEnabled
                 ? 'Click or drag any friendly piece to view its point value and legal move pattern.'
                 : 'Coach hints are off. Check the Pieces tab anytime for movement diagrams.'}

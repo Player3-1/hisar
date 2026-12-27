@@ -169,6 +169,74 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function hasPlayerProof(usernameKey) {
+      return isValidUsernameKey(usernameKey)
+        && existsAfter(/databases/$(database)/documents/playerProofs/$(usernameKey))
+        && getAfter(/databases/$(database)/documents/playerProofs/$(usernameKey)).data.updatedAt == request.time;
+    }
+
+    function isValidRankedQueue(data) {
+      return data.keys().hasAll([
+          'usernameKey', 'username', 'elo', 'allowBots',
+          'joinedAtMs', 'heartbeatAtMs', 'activeRoomId', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'usernameKey', 'username', 'elo', 'allowBots',
+          'joinedAtMs', 'heartbeatAtMs', 'activeRoomId', 'updatedAt'
+        ])
+        && isValidUsernameKey(data.usernameKey)
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 24
+        && data.elo is int && data.elo >= 0 && data.elo <= 4000
+        && data.allowBots is bool
+        && data.joinedAtMs is int && data.joinedAtMs >= 0
+        && data.heartbeatAtMs is int && data.heartbeatAtMs >= 0
+        && data.activeRoomId is string && (data.activeRoomId == '' || isValidId(data.activeRoomId))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRankedRoom(data) {
+      return data.keys().hasAll([
+          'status', 'lightKey', 'lightName', 'lightElo', 'lightIsBot', 'lightAvatarId',
+          'darkKey', 'darkName', 'darkElo', 'darkIsBot', 'darkAvatarId',
+          'turn', 'moves', 'lightTimeMs', 'darkTimeMs', 'turnStartedAtMs', 'afkDeadlineAtMs',
+          'winner', 'reason', 'message', 'afkKey', 'lightDelta', 'darkDelta',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'status', 'lightKey', 'lightName', 'lightElo', 'lightIsBot', 'lightAvatarId',
+          'darkKey', 'darkName', 'darkElo', 'darkIsBot', 'darkAvatarId',
+          'turn', 'moves', 'lightTimeMs', 'darkTimeMs', 'turnStartedAtMs', 'afkDeadlineAtMs',
+          'winner', 'reason', 'message', 'afkKey', 'lightDelta', 'darkDelta',
+          'createdAt', 'updatedAt'
+        ])
+        && data.status is string && data.status in ['active', 'ended']
+        && isValidUsernameKey(data.lightKey)
+        && data.lightName is string && data.lightName.size() >= 1 && data.lightName.size() <= 40
+        && data.lightElo is int && data.lightElo >= 0 && data.lightElo <= 4000
+        && data.lightIsBot is bool
+        && data.lightAvatarId is string && data.lightAvatarId.size() >= 1 && data.lightAvatarId.size() <= 24 && data.lightAvatarId.matches('^[a-z0-9-]+$')
+        && isValidUsernameKey(data.darkKey)
+        && data.darkName is string && data.darkName.size() >= 1 && data.darkName.size() <= 40
+        && data.darkElo is int && data.darkElo >= 0 && data.darkElo <= 4000
+        && data.darkIsBot is bool
+        && data.darkAvatarId is string && data.darkAvatarId.size() >= 1 && data.darkAvatarId.size() <= 24 && data.darkAvatarId.matches('^[a-z0-9-]+$')
+        && data.turn is string && data.turn in ['light', 'dark']
+        && data.moves is list && data.moves.size() <= 160
+        && (data.moves.size() == 0 || isValidCompactMove(data.moves[0]))
+        && data.lightTimeMs is int && data.lightTimeMs >= 0 && data.lightTimeMs <= 300000
+        && data.darkTimeMs is int && data.darkTimeMs >= 0 && data.darkTimeMs <= 300000
+        && data.turnStartedAtMs is int && data.turnStartedAtMs >= 0
+        && data.afkDeadlineAtMs is int && data.afkDeadlineAtMs >= 0
+        && data.winner is string && data.winner in ['', 'light', 'dark', 'draw']
+        && data.reason is string && data.reason in ['', 'kale_yendi', 'sure_doldu', 'pes_etti', 'berabere', 'afk_ban', 'rakip_cikti']
+        && data.message is string && data.message.size() <= 160
+        && data.afkKey is string && (data.afkKey == '' || isValidUsernameKey(data.afkKey))
+        && data.lightDelta is int && data.lightDelta >= -60 && data.lightDelta <= 60
+        && data.darkDelta is int && data.darkDelta >= -60 && data.darkDelta <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection: /openings/{openingId} ---
     match /openings/{openingId} {
       allow get: if isValidId(openingId);
@@ -309,6 +377,102 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/playerProofs/$(incoming().ownerKey)).data.updatedAt == request.time;
 
       allow update, delete: if false;
+    }
+
+    // --- Collection: /rankedQueue/{usernameKey} ---
+    match /rankedQueue/{usernameKey} {
+      allow get: if isValidUsernameKey(usernameKey);
+      allow list: if 'limit' in request.query
+        && request.query.limit is int
+        && request.query.limit >= 1
+        && request.query.limit <= 50;
+
+      allow create: if isValidUsernameKey(usernameKey)
+        && isValidRankedQueue(incoming())
+        && incoming().usernameKey == usernameKey
+        && incoming().updatedAt == request.time
+        && hasPlayerProof(usernameKey);
+
+      allow update: if isValidUsernameKey(usernameKey)
+        && isValidRankedQueue(incoming())
+        && incoming().usernameKey == usernameKey
+        && incoming().usernameKey == existing().usernameKey
+        && incoming().updatedAt == request.time
+        && (
+          hasPlayerProof(usernameKey)
+          || (
+            existing().activeRoomId == ''
+            && incoming().activeRoomId != ''
+            && isValidId(incoming().activeRoomId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activeRoomId', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/rankedRooms/$(incoming().activeRoomId))
+            && getAfter(/databases/$(database)/documents/rankedRooms/$(incoming().activeRoomId)).data.status == 'active'
+            && (
+              getAfter(/databases/$(database)/documents/rankedRooms/$(incoming().activeRoomId)).data.lightKey == usernameKey
+              || getAfter(/databases/$(database)/documents/rankedRooms/$(incoming().activeRoomId)).data.darkKey == usernameKey
+            )
+          )
+        );
+
+      allow delete: if isValidUsernameKey(usernameKey)
+        && hasPlayerProof(usernameKey);
+    }
+
+    // --- Collection: /rankedRooms/{roomId} ---
+    match /rankedRooms/{roomId} {
+      allow get: if isValidId(roomId);
+      allow list: if 'limit' in request.query
+        && request.query.limit is int
+        && request.query.limit >= 1
+        && request.query.limit <= 30
+        && resource.data.status is string
+        && resource.data.status in ['active', 'ended'];
+
+      allow create: if isValidId(roomId)
+        && isValidRankedRoom(incoming())
+        && incoming().status == 'active'
+        && incoming().moves.size() == 0
+        && incoming().turn == 'light'
+        && incoming().winner == ''
+        && incoming().reason == ''
+        && incoming().afkKey == ''
+        && incoming().lightDelta == 0
+        && incoming().darkDelta == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (!incoming().lightIsBot && hasPlayerProof(incoming().lightKey))
+          || (!incoming().darkIsBot && hasPlayerProof(incoming().darkKey))
+        );
+
+      allow update: if isValidId(roomId)
+        && isValidRankedRoom(incoming())
+        && existing().status == 'active'
+        && incoming().lightKey == existing().lightKey
+        && incoming().lightName == existing().lightName
+        && incoming().lightElo == existing().lightElo
+        && incoming().lightIsBot == existing().lightIsBot
+        && incoming().lightAvatarId == existing().lightAvatarId
+        && incoming().darkKey == existing().darkKey
+        && incoming().darkName == existing().darkName
+        && incoming().darkElo == existing().darkElo
+        && incoming().darkIsBot == existing().darkIsBot
+        && incoming().darkAvatarId == existing().darkAvatarId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().moves.size() >= existing().moves.size()
+        && incoming().moves.size() <= existing().moves.size() + 1
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'turn', 'moves', 'lightTimeMs', 'darkTimeMs',
+          'turnStartedAtMs', 'afkDeadlineAtMs',
+          'winner', 'reason', 'message', 'afkKey', 'lightDelta', 'darkDelta', 'updatedAt'
+        ])
+        && (
+          (!existing().lightIsBot && hasPlayerProof(existing().lightKey))
+          || (!existing().darkIsBot && hasPlayerProof(existing().darkKey))
+        );
+
+      allow delete: if false;
     }
   }
 }

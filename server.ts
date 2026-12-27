@@ -570,17 +570,6 @@ setInterval(() => {
     const winnerSide: Side = activeSide === 'light' ? 'dark' : 'light';
     const winnerPlayer = winnerSide === 'light' ? room.light : room.dark;
 
-    if (now >= room.afkDeadlineAt && !activePlayer.isBot) {
-      finishRoom(
-        room,
-        winnerSide,
-        'afk_ban',
-        `${activePlayer.username} did not move for 5 minutes and was banned for AFK. ${winnerPlayer.username} wins!`,
-        activePlayer.usernameKey
-      );
-      continue;
-    }
-
     const baseTimeMs = activeSide === 'light' ? room.lightTimeMs : room.darkTimeMs;
     const remainingMs = baseTimeMs - (now - room.turnStartedAt);
     if (remainingMs <= 0) {

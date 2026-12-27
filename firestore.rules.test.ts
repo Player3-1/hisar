@@ -867,6 +867,43 @@ const adminOpeningWithBranches: OpeningDefinition = {
     const tieMatch = getOpeningMatchDetails(fourPlyHistory.slice(0, 2), [shortOp, customSameLen]);
     assert.equal(tieMatch?.opening.id, 'custom-same-len', 'Custom opening must beat identical-length built-in');
   }
+
+  // 13. Verify cross-instance Firestore ranked multiplayer rules, blueprint, and production server script
+  {
+    assert.ok(
+      rulesText.includes('function hasPlayerProof(usernameKey)') &&
+        rulesText.includes('existsAfter(/databases/$(database)/documents/playerProofs/$(usernameKey))'),
+      'hasPlayerProof must guard getAfter with existsAfter to avoid missing-doc errors'
+    );
+    assert.ok(
+      rulesText.includes('match /rankedQueue/{usernameKey}') &&
+        rulesText.includes('function isValidRankedQueue(data)') &&
+        rulesText.includes('match /rankedRooms/{roomId}') &&
+        rulesText.includes('function isValidRankedRoom(data)'),
+      'firestore.rules must define validated rankedQueue and rankedRooms rules'
+    );
+    assert.ok(
+      rulesText.includes("incoming().diff(existing()).affectedKeys().hasOnly(['activeRoomId', 'updatedAt'])") &&
+        rulesText.includes('incoming().moves.size() <= existing().moves.size() + 1'),
+      'rankedQueue pairing and rankedRooms moves must be strictly constrained'
+    );
+
+    const blueprint = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
+    ) as { entities: Record<string, unknown>; firestore: Record<string, unknown> };
+    assert.ok(blueprint.entities.RankedQueueEntry, 'Blueprint must define RankedQueueEntry');
+    assert.ok(blueprint.entities.RankedRoom, 'Blueprint must define RankedRoom');
+    assert.ok(blueprint.firestore['/rankedQueue/{usernameKey}'], 'Blueprint must map /rankedQueue/{usernameKey}');
+    assert.ok(blueprint.firestore['/rankedRooms/{roomId}'], 'Blueprint must map /rankedRooms/{roomId}');
+
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    ) as { scripts: Record<string, string> };
+    assert.ok(
+      pkg.scripts.build.includes('esbuild server.ts') && pkg.scripts.start === 'node server.js',
+      'Production build must bundle server.ts to server.js and start with node server.js'
+    );
+  }
 }
 
 console.log('All firestore.rules, tactical puzzle, Gunner sweep, branched openings, match analysis, ranked Elo, and Dirty Dozen checks passed.');

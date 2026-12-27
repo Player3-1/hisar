@@ -695,7 +695,7 @@ export const AdminOpeningModal: React.FC<AdminOpeningModalProps> = ({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs text-[#cfccc4]">
-                      Reset any player&apos;s Elo to 0 or lift AFK bans.
+                      Reset any player&apos;s Elo to 0 or manage player bans.
                     </p>
                     <button
                       type="button"

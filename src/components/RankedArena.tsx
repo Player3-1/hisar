@@ -371,7 +371,7 @@ export const RankedArena: React.FC<RankedArenaProps> = ({
                 </div>
                 <p className="text-xs text-[#fecaca] leading-relaxed">
                   {playerSession.profile.banReason ||
-                    'Banned due to 5 minutes of AFK inactivity during a Ranked match.'}
+                    'This account has been banned from Ranked play by an administrator.'}
                 </p>
               </div>
             ) : queueState.inQueue ? (
@@ -433,17 +433,16 @@ export const RankedArena: React.FC<RankedArenaProps> = ({
         )}
       </div>
 
-      {/* AFK Policy & Elo Note */}
+      {/* Match Clock Note */}
       <div className="bg-[#272522] border border-white/10 rounded-lg p-4 space-y-1.5">
         <div className="flex items-center justify-between text-xs font-semibold text-[#f1efe9]">
-          <span>5-Minute Match Clock &amp; AFK Ban Policy</span>
-          <span className="text-[#9e9b93] font-normal">Server Enforced</span>
+          <span>5-Minute Match Clock</span>
+          <span className="text-[#9e9b93] font-normal">Random Sides</span>
         </div>
         <p className="text-xs text-[#cfccc4] leading-relaxed">
           Colors are assigned randomly and every player has a{' '}
-          <strong className="text-[#f1efe9]">5-minute clock</strong>. If no move is made for{' '}
-          <strong className="text-[#fca5a5]">5 consecutive minutes</strong> on a single turn, the
-          inactive account receives an automatic <strong className="text-[#fca5a5]">AFK Ban</strong>.
+          <strong className="text-[#f1efe9]">5-minute clock</strong>. If a player&apos;s clock runs
+          out, their opponent wins the match.
         </p>
       </div>
 
