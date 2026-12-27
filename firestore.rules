@@ -1,0 +1,314 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidUsernameKey(key) {
+      return key is string && key.size() >= 3 && key.size() <= 24 && key.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidHexHash(h) {
+      return h is string && h.size() == 64 && h.matches('^[a-f0-9]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser()
+        && (
+          ('email' in request.auth.token
+            && request.auth.token.email is string
+            && request.auth.token.email.lower() == 'derinizlesin@gmail.com')
+          || request.auth.uid == 'wkEbc1WDn5PdYrRL07OvOUCO7A42'
+        );
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidCoord(c) {
+      return c is map
+        && c.keys().hasAll(['row', 'col'])
+        && c.keys().hasOnly(['row', 'col'])
+        && c.row is int && c.row >= 0 && c.row <= 6
+        && c.col is int && c.col >= 0 && c.col <= 6;
+    }
+
+    function isValidMoveOption(opt) {
+      return opt is map
+        && opt.keys().hasAll(['notation', 'from', 'to'])
+        && opt.keys().hasOnly(['notation', 'from', 'to'])
+        && opt.notation is string && opt.notation.size() >= 1 && opt.notation.size() <= 24
+        && isValidCoord(opt.from)
+        && isValidCoord(opt.to);
+    }
+
+    function isValidOpeningStep(step) {
+      return step is map
+        && step.keys().hasAll(['kind'])
+        && (
+          (
+            step.kind == 'any'
+            && step.keys().hasOnly(['kind', 'sampleNotation'])
+            && (
+              !('sampleNotation' in step) ||
+              (step.sampleNotation is string && step.sampleNotation.size() >= 1 && step.sampleNotation.size() <= 24)
+            )
+          ) || (
+            step.kind == 'move'
+            && step.keys().hasAll(['kind', 'notation', 'from', 'to', 'options'])
+            && step.keys().hasOnly(['kind', 'notation', 'from', 'to', 'options'])
+            && step.notation is string && step.notation.size() >= 1 && step.notation.size() <= 24
+            && isValidCoord(step.from)
+            && isValidCoord(step.to)
+            && step.options is list && step.options.size() >= 1 && step.options.size() <= 20
+            && isValidMoveOption(step.options[0])
+          )
+        );
+    }
+
+    function isValidOpeningVariant(variant) {
+      return variant is map
+        && variant.keys().hasAll(['steps'])
+        && variant.keys().hasOnly(['steps'])
+        && variant.steps is list && variant.steps.size() >= 1 && variant.steps.size() <= 40
+        && isValidOpeningStep(variant.steps[0]);
+    }
+
+    function isValidOpening(data) {
+      return data.keys().hasAll(['name', 'steps', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['name', 'steps', 'variants', 'createdBy', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 40
+        && isValidOpeningStep(data.steps[0])
+        && (
+          !('variants' in data) ||
+          (
+            data.variants is list
+            && data.variants.size() <= 16
+            && (data.variants.size() == 0 || isValidOpeningVariant(data.variants[0]))
+          )
+        );
+    }
+
+    function isValidPlayer(data) {
+      return data.keys().hasAll(['username', 'elo', 'wins', 'losses', 'draws', 'solvedPuzzles', 'banned', 'banReason', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['username', 'elo', 'wins', 'losses', 'draws', 'solvedPuzzles', 'banned', 'banReason', 'createdAt', 'updatedAt'])
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 24
+        && data.elo is int && data.elo >= 0 && data.elo <= 4000
+        && data.wins is int && data.wins >= 0 && data.wins <= 100000
+        && data.losses is int && data.losses >= 0 && data.losses <= 100000
+        && data.draws is int && data.draws >= 0 && data.draws <= 100000
+        && data.solvedPuzzles is list && data.solvedPuzzles.size() <= 100
+        && (data.solvedPuzzles.size() == 0 || (data.solvedPuzzles[0] is string && data.solvedPuzzles[0].size() <= 40))
+        && data.banned is bool
+        && data.banReason is string && data.banReason.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompactMove(m) {
+      return m is map
+        && m.keys().hasAll(['from', 'to'])
+        && m.keys().hasOnly(['from', 'to', 'promotion'])
+        && isValidCoord(m.from)
+        && isValidCoord(m.to)
+        && (!('promotion' in m) || (m.promotion is string && m.promotion in ['topcu', 'kama', 'cekirge', 'sqoot', 'guardian', 'frog']));
+    }
+
+    function isValidMatch(data) {
+      return data.keys().hasAll([
+          'ownerKey', 'gameMode', 'playerSide', 'whiteName', 'blackName',
+          'whiteElo', 'blackElo', 'winner', 'reason', 'openingName', 'moves', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerKey', 'gameMode', 'playerSide', 'whiteName', 'blackName',
+          'whiteElo', 'blackElo', 'winner', 'reason', 'openingName', 'moves', 'createdAt'
+        ])
+        && isValidUsernameKey(data.ownerKey)
+        && data.gameMode is string && data.gameMode in ['bot', 'ranked', 'local']
+        && data.playerSide is string && data.playerSide in ['light', 'dark']
+        && data.whiteName is string && data.whiteName.size() >= 1 && data.whiteName.size() <= 40
+        && data.blackName is string && data.blackName.size() >= 1 && data.blackName.size() <= 40
+        && data.whiteElo is int && data.whiteElo >= 0 && data.whiteElo <= 4000
+        && data.blackElo is int && data.blackElo >= 0 && data.blackElo <= 4000
+        && data.winner is string && data.winner in ['light', 'dark', 'draw']
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 32
+        && data.openingName is string && data.openingName.size() <= 80
+        && data.moves is list && data.moves.size() <= 160
+        && (data.moves.size() == 0 || isValidCompactMove(data.moves[0]))
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection: /openings/{openingId} ---
+    match /openings/{openingId} {
+      allow get: if isValidId(openingId);
+      allow list: if 'limit' in request.query
+        && request.query.limit is int
+        && request.query.limit >= 1
+        && request.query.limit <= 100;
+
+      allow create: if isVerifiedUser()
+        && isAdmin()
+        && isValidId(openingId)
+        && isValidOpening(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(openingId)
+        && isValidOpening(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'steps', 'variants'])
+        && isAdmin();
+
+      allow delete: if isVerifiedUser()
+        && isValidId(openingId)
+        && isAdmin();
+    }
+
+    // --- Collection: /admins/{userId} ---
+    match /admins/{userId} {
+      allow get: if isVerifiedUser()
+        && isValidId(userId)
+        && (request.auth.uid == userId || isBootstrappedAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // --- Collection: /players/{usernameKey} ---
+    match /players/{usernameKey} {
+      allow get: if isValidUsernameKey(usernameKey);
+      allow list: if 'limit' in request.query
+        && request.query.limit is int
+        && request.query.limit >= 1
+        && request.query.limit <= 50;
+
+      allow create: if isValidUsernameKey(usernameKey)
+        && isValidPlayer(incoming())
+        && incoming().elo == 0
+        && incoming().wins == 0
+        && incoming().losses == 0
+        && incoming().draws == 0
+        && incoming().solvedPuzzles.size() == 0
+        && incoming().banned == false
+        && incoming().banReason == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/playerSecrets/$(usernameKey));
+
+      allow update: if (
+        isValidUsernameKey(usernameKey)
+        && isValidPlayer(incoming())
+        && incoming().username == existing().username
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'wins', 'losses', 'draws', 'solvedPuzzles', 'banned', 'banReason', 'updatedAt'])
+        && (
+          (
+            (!('banned' in existing()) || existing().banned == false || incoming().banned == true)
+            && getAfter(/databases/$(database)/documents/playerProofs/$(usernameKey)).data.updatedAt == request.time
+            && (
+              (
+                incoming().elo >= existing().elo - 60
+                && incoming().elo <= existing().elo + 60
+              ) || (
+                incoming().elo == 0
+                && incoming().wins == 0
+                && incoming().losses == 0
+                && incoming().draws == 0
+                && incoming().banned == existing().banned
+                && incoming().banReason == existing().banReason
+              )
+            )
+          ) || (
+            isVerifiedUser()
+            && isAdmin()
+          )
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // --- Collection: /playerSecrets/{usernameKey} ---
+    match /playerSecrets/{usernameKey} {
+      allow read, update, delete: if false;
+      allow create: if isValidUsernameKey(usernameKey)
+        && incoming().keys().hasAll(['passHash'])
+        && incoming().keys().hasOnly(['passHash'])
+        && isValidHexHash(incoming().passHash)
+        && !exists(/databases/$(database)/documents/players/$(usernameKey))
+        && existsAfter(/databases/$(database)/documents/players/$(usernameKey));
+    }
+
+    // --- Collection: /playerVerify/{token} ---
+    match /playerVerify/{token} {
+      allow get: if isValidId(token)
+        && token.matches('^[a-z0-9_]{3,24}--[a-f0-9]{64}$')
+        && exists(/databases/$(database)/documents/playerSecrets/$(token.split('--')[0]))
+        && get(/databases/$(database)/documents/playerSecrets/$(token.split('--')[0])).data.passHash == token.split('--')[1];
+      allow list, write: if false;
+    }
+
+    // --- Collection: /playerProofs/{usernameKey} ---
+    match /playerProofs/{usernameKey} {
+      allow read, delete: if false;
+      allow create, update: if isValidUsernameKey(usernameKey)
+        && incoming().keys().hasAll(['passHash', 'updatedAt'])
+        && incoming().keys().hasOnly(['passHash', 'updatedAt'])
+        && isValidHexHash(incoming().passHash)
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/playerSecrets/$(usernameKey))
+        && incoming().passHash == get(/databases/$(database)/documents/playerSecrets/$(usernameKey)).data.passHash;
+    }
+
+    // --- Collection: /matches/{matchId} ---
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId);
+      allow list: if 'limit' in request.query
+        && request.query.limit is int
+        && request.query.limit >= 1
+        && request.query.limit <= 30
+        && resource.data.ownerKey is string
+        && isValidUsernameKey(resource.data.ownerKey);
+
+      allow create: if isValidId(matchId)
+        && isValidMatch(incoming())
+        && incoming().createdAt == request.time
+        && getAfter(/databases/$(database)/documents/playerProofs/$(incoming().ownerKey)).data.updatedAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}

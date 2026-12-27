@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "Opening": {
+      "title": "Opening",
+      "description": "Custom 7x7 opening sequence defined by an admin, supporting wildcard steps and multiple move options per step.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Display name of the opening."
+        },
+        "steps": {
+          "type": "array",
+          "description": "Ordered list (1..40) of native OpeningStep objects (kind: 'move' | 'any')."
+        },
+        "variants": {
+          "type": "array",
+          "description": "Optional list (0..16) of alternative continuation lines ({ steps: OpeningStep[] }) branching from alternative moves."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the admin who created the opening."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the opening was created."
+        }
+      },
+      "required": ["name", "steps", "createdBy", "createdAt"]
+    },
+    "Admin": {
+      "title": "Admin",
+      "description": "Trusted administrator record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Verified Google account email of the admin."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 16,
+          "description": "Fixed admin role identifier."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was recorded."
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "Player": {
+      "title": "Player",
+      "description": "Registered username-based player profile with Elo rating, ranked record, and solved puzzle IDs.",
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "description": "Display username chosen by the player."
+        },
+        "elo": {
+          "type": "integer",
+          "description": "Current ranked Elo rating (0..4000, starts at 0)."
+        },
+        "wins": {
+          "type": "integer",
+          "description": "Total ranked wins."
+        },
+        "losses": {
+          "type": "integer",
+          "description": "Total ranked losses."
+        },
+        "draws": {
+          "type": "integer",
+          "description": "Total ranked draws."
+        },
+        "solvedPuzzles": {
+          "type": "array",
+          "description": "List of solved puzzle IDs (0..100)."
+        },
+        "banned": {
+          "type": "boolean",
+          "description": "Whether the player is banned from Ranked play (e.g. 5-minute AFK timeout)."
+        },
+        "banReason": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Reason for Ranked ban, or empty string if active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the player registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest profile/Elo update."
+        }
+      },
+      "required": ["username", "elo", "wins", "losses", "draws", "solvedPuzzles", "banned", "banReason", "createdAt", "updatedAt"]
+    },
+    "PlayerSecret": {
+      "title": "PlayerSecret",
+      "description": "Non-readable PBKDF2 credential verifier hash keyed by normalized username.",
+      "type": "object",
+      "properties": {
+        "passHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "64-character hex PBKDF2 password verifier."
+        }
+      },
+      "required": ["passHash"]
+    },
+    "PlayerProof": {
+      "title": "PlayerProof",
+      "description": "Write-only atomic batch proof document validating password hash during player profile updates.",
+      "type": "object",
+      "properties": {
+        "passHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$",
+          "description": "64-character hex PBKDF2 password verifier."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp synchronized with the player update batch."
+        }
+      },
+      "required": ["passHash", "updatedAt"]
+    },
+    "Match": {
+      "title": "Match",
+      "description": "Immutable completed game archive belonging to a registered player for Match Review and opening/blunder analysis.",
+      "type": "object",
+      "properties": {
+        "ownerKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Normalized usernameKey of the player who saved the match."
+        },
+        "gameMode": {
+          "type": "string",
+          "enum": ["bot", "ranked", "local"],
+          "maxLength": 16,
+          "description": "Game mode played."
+        },
+        "playerSide": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "maxLength": 8,
+          "description": "Side controlled by the saving player."
+        },
+        "whiteName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display name of the White player."
+        },
+        "blackName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display name of the Black player."
+        },
+        "whiteElo": {
+          "type": "integer",
+          "description": "White rating at the time of the match (0..4000)."
+        },
+        "blackElo": {
+          "type": "integer",
+          "description": "Black rating at the time of the match (0..4000)."
+        },
+        "winner": {
+          "type": "string",
+          "enum": ["light", "dark", "draw"],
+          "maxLength": 8,
+          "description": "Winning side or draw."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Match termination reason code."
+        },
+        "openingName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Matched opening name, or empty string if none matched."
+        },
+        "moves": {
+          "type": "array",
+          "description": "Ordered list (0..160) of compact moves ({ from, to, promotion?: 'topcu' | 'kama' | 'cekirge' | 'sqoot' | 'guardian' | 'frog' })."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the match record was archived."
+        }
+      },
+      "required": [
+        "ownerKey",
+        "gameMode",
+        "playerSide",
+        "whiteName",
+        "blackName",
+        "whiteElo",
+        "blackElo",
+        "winner",
+        "reason",
+        "openingName",
+        "moves",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/openings/{openingId}": {
+      "schema": {
+        "$ref": "#/entities/Opening"
+      },
+      "description": "Publicly readable opening book definitions; mutations restricted to verified admins."
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/Admin"
+      },
+      "description": "Private admin role records keyed by Firebase Auth UID."
+    },
+    "/players/{usernameKey}": {
+      "schema": {
+        "$ref": "#/entities/Player"
+      },
+      "description": "Publicly readable player Elo profiles and puzzle progress; atomic updates require verified credential proof."
+    },
+    "/playerSecrets/{usernameKey}": {
+      "schema": {
+        "$ref": "#/entities/PlayerSecret"
+      },
+      "description": "Non-readable password verifiers created atomically with player profiles."
+    },
+    "/playerProofs/{usernameKey}": {
+      "schema": {
+        "$ref": "#/entities/PlayerProof"
+      },
+      "description": "Non-readable atomic write-proof documents verified against playerSecrets."
+    },
+    "/matches/{matchId}": {
+      "schema": {
+        "$ref": "#/entities/Match"
+      },
+      "description": "Immutable completed match logs saved atomically with playerProofs for Match Review."
+    }
+  }
+}
