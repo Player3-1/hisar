@@ -10,6 +10,7 @@ import {
   findKale,
   findMatchingOpening,
   formatMoveNotation,
+  getAllLegalMoves,
   getMoveCapturedPieces,
   getMovesForPiece,
   getOpeningMatchDetails,
@@ -224,9 +225,15 @@ assert.equal(sanitized.variants?.[0].steps.length, 2);
   assert.equal(afterCastling[6][6], null, 'Gunner start square must be empty');
 }
 
-// 4. Verify all 40 Tactical Puzzles are 100% legal and end with opponent Castle captured
+// 4. Verify all 40 Tactical Puzzles are 100% legal, strictly forced, and end with opponent Castle captured
 assert.equal(TACTICAL_PUZZLES.length, 40, 'Expected 40 tactical puzzles');
 const diffCounts = { easy: 0, medium: 0, hard: 0, master: 0 };
+const deflectionTrapIds = new Set(['pz-26-kama-deflection-shield', 'pz-29-black-kama-deflection']);
+const winIn1Moves = (b: (typeof TACTICAL_PUZZLES)[number]['board'], s: 'light' | 'dark') =>
+  getAllLegalMoves(b, s, false).filter((m) =>
+    (m.captured?.type === 'kale') || (m.capturedCoords && m.capturedCoords.some((c) => b[c.row]?.[c.col]?.type === 'kale'))
+  );
+
 for (const pz of TACTICAL_PUZZLES) {
   diffCounts[getPuzzleDifficulty(pz)]++;
   let board = pz.board.map((r) => r.map((c) => (c ? { ...c } : null)));
@@ -234,6 +241,15 @@ for (const pz of TACTICAL_PUZZLES) {
 
   for (let i = 0; i < pz.solution.length; i++) {
     const step = pz.solution[i];
+    const isFinal = i === pz.solution.length - 1;
+    if (!isFinal) {
+      assert.equal(
+        winIn1Moves(board, pz.playerSide).length,
+        0,
+        `Puzzle ${pz.id} step ${i + 1} must NOT skip an immediate Castle-in-1 win`
+      );
+    }
+
     const legalMoves = getMovesForPiece(board, step.from, true);
     const matchingMove = legalMoves.find(
       (m) =>
@@ -248,15 +264,56 @@ for (const pz of TACTICAL_PUZZLES) {
 
     board = applyMove(board, matchingMove);
 
+    if (!isFinal) {
+      assert.equal(
+        winIn1Moves(board, oppSide).length,
+        0,
+        `Puzzle ${pz.id} step ${i + 1} must NOT allow opponent to capture player Castle`
+      );
+    }
+
     if (step.reply) {
-      const replyMoves = getMovesForPiece(board, step.reply.from, true);
-      const matchingReply = replyMoves.find(
-        (m) => m.to.row === step.reply!.to.row && m.to.col === step.reply!.to.col
+      const oppAll = getAllLegalMoves(board, oppSide, false);
+      const matchingReply = oppAll.find(
+        (m) =>
+          m.from.row === step.reply!.from.row &&
+          m.from.col === step.reply!.from.col &&
+          m.to.row === step.reply!.to.row &&
+          m.to.col === step.reply!.to.col
       );
       assert.ok(
         matchingReply,
         `Puzzle ${pz.id} reply ${i + 1} (${step.reply.from.row},${step.reply.from.col} -> ${step.reply.to.row},${step.reply.to.col}) must be legal`
       );
+
+      if (!deflectionTrapIds.has(pz.id)) {
+        const rem = pz.solution.length - 1 - i;
+        if (rem === 1) {
+          const escapes = oppAll.filter((om) => winIn1Moves(applyMove(board, om), pz.playerSide).length === 0);
+          assert.equal(
+            escapes.length,
+            0,
+            `Puzzle ${pz.id} step ${i + 1} allows ${escapes.length} escape(s) from Castle-in-1`
+          );
+        } else if (rem === 2) {
+          const escapes = oppAll.filter((om) => {
+            const ao = applyMove(board, om);
+            if (winIn1Moves(ao, pz.playerSide).length > 0) return false;
+            return !getAllLegalMoves(ao, pz.playerSide, false).some((pm2) => {
+              const ap2 = applyMove(ao, pm2);
+              if (winIn1Moves(ap2, oppSide).length > 0) return false;
+              const or2 = getAllLegalMoves(ap2, oppSide, false);
+              return or2.length > 0 && or2.every((o2) => winIn1Moves(applyMove(ap2, o2), pz.playerSide).length > 0);
+            });
+          });
+          assert.equal(
+            escapes.length,
+            0,
+            `Puzzle ${pz.id} step ${i + 1} allows ${escapes.length} escape(s) from forced Castle-in-2`
+          );
+        }
+      }
+
       board = applyMove(board, matchingReply);
     }
   }
