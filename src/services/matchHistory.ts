@@ -9,6 +9,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
+import { withPlayerProofLock } from './proofQueue';
 import {
   CompactMove,
   GameEndReason,
@@ -115,28 +116,30 @@ export async function savePlayedMatch(params: {
   writeLocalMatches([localRecord, ...existingLocal]);
 
   if (params.session) {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'playerProofs', params.session.profile.usernameKey), {
-      passHash: params.session.passHash,
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'matches', matchId), {
-      ownerKey: params.session.profile.usernameKey,
-      gameMode: params.gameMode,
-      playerSide: params.playerSide,
-      whiteName: cleanWhiteName,
-      blackName: cleanBlackName,
-      whiteElo: cleanWhiteElo,
-      blackElo: cleanBlackElo,
-      winner: params.winner,
-      reason: params.reason,
-      openingName: cleanOpening,
-      moves: compactMoves,
-      createdAt: serverTimestamp(),
-    });
-
+    const activeSession = params.session;
     try {
-      await batch.commit();
+      await withPlayerProofLock(activeSession.profile.usernameKey, () => {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'playerProofs', activeSession.profile.usernameKey), {
+          passHash: activeSession.passHash,
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'matches', matchId), {
+          ownerKey: activeSession.profile.usernameKey,
+          gameMode: params.gameMode,
+          playerSide: params.playerSide,
+          whiteName: cleanWhiteName,
+          blackName: cleanBlackName,
+          whiteElo: cleanWhiteElo,
+          blackElo: cleanBlackElo,
+          winner: params.winner,
+          reason: params.reason,
+          openingName: cleanOpening,
+          moves: compactMoves,
+          createdAt: serverTimestamp(),
+        });
+        return batch.commit();
+      });
     } catch (err) {
       try {
         handleFirestoreError(err, OperationType.CREATE, `matches/${matchId}`);

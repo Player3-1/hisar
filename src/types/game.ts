@@ -40,7 +40,7 @@ export type BotId = 'cirak' | 'kalfa' | 'usta' | 'buyukusta';
 
 export type GameMode = 'bot' | 'ranked' | 'local';
 
-export type WorkspaceView = 'play' | 'ranked' | 'openings' | 'puzzles' | 'review';
+export type WorkspaceView = 'play' | 'ranked' | 'openings' | 'puzzles' | 'review' | 'social' | 'spectate';
 
 export type BoardThemeId = 'classic' | 'walnut' | 'slate';
 
@@ -165,15 +165,31 @@ export interface PuzzleStep {
   };
 }
 
+export type PuzzleDifficulty = 'easy' | 'medium' | 'hard' | 'master';
+
 export interface PuzzleDefinition {
   id: string;
   title: string;
   rating: number;
+  difficulty?: PuzzleDifficulty;
   theme: string;
   description: string;
   playerSide: Side;
   board: (Piece | null)[][];
   solution: PuzzleStep[];
+}
+
+export interface FriendshipDoc {
+  id: string;
+  userA: string;
+  userB: string;
+  users: string[];
+  requesterKey: string;
+  status: 'pending' | 'accepted';
+  userAName: string;
+  userBName: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CompactMove {

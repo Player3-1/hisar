@@ -9,6 +9,7 @@ import {
   Shield,
   Swords,
   Trophy,
+  UserPlus,
   Users,
 } from 'lucide-react';
 import {
@@ -28,6 +29,8 @@ interface RankedArenaProps {
   onJoinQueue: (opts?: { allowBots?: boolean; immediateBot?: boolean }) => void;
   onLeaveQueue: () => void;
   onBackToBoard: () => void;
+  friendKeys?: Set<string>;
+  onQuickAddFriend?: (username: string) => void;
 }
 
 function getDivisionName(elo: number): string {
@@ -48,6 +51,8 @@ export const RankedArena: React.FC<RankedArenaProps> = ({
   onJoinQueue,
   onLeaveQueue,
   onBackToBoard,
+  friendKeys,
+  onQuickAddFriend,
 }) => {
   // Inline username/password auth inside Ranked Arena
   const [authMode, setAuthMode] = useState<'login' | 'register'>('register');
@@ -493,13 +498,26 @@ export const RankedArena: React.FC<RankedArenaProps> = ({
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex items-center gap-2.5 shrink-0">
                     <span className="text-[#9e9b93]">
                       {p.wins}W / {p.losses}L / {p.draws}D
                     </span>
                     <span className="font-mono font-bold text-[#81b64c] w-10 text-right">
                       {p.elo}
                     </span>
+                    {playerSession &&
+                      onQuickAddFriend &&
+                      !isMe &&
+                      !friendKeys?.has(p.usernameKey) && (
+                        <button
+                          type="button"
+                          onClick={() => onQuickAddFriend(p.username)}
+                          title={`Add ${p.username} as friend`}
+                          className="p-1 rounded bg-[#2a2824] hover:bg-[#81b64c] text-[#9e9b93] hover:text-[#151811] transition-colors cursor-pointer"
+                        >
+                          <UserPlus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                   </div>
                 </div>
               );

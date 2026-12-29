@@ -7,6 +7,7 @@ import {
   MoveRecord,
   OpeningDefinition,
   Piece,
+  PieceType,
   Side,
 } from '../types/game';
 import {
@@ -198,6 +199,643 @@ function isCastleSafeAfterMove(
   return !isSquareAttackedBy(boardAfter, ownKale.row, ownKale.col, oppSide);
 }
 
+interface ForkDetectionResult {
+  isFork: boolean;
+  targets: Piece[];
+  includesCastle: boolean;
+  isDoubleAttack: boolean;
+  forkerUncapturable: boolean;
+  captureLosesCastle: boolean;
+  captureLosesGame: boolean;
+  guaranteedGainCp: number;
+}
+
+function getPieceThreatTargets(
+  board: (Piece | null)[][],
+  attackerSide: Side
+): Map<string, { piece: Piece; minAttackerVal: number; defended: boolean; row: number; col: number }> {
+  const oppSide: Side = attackerSide === 'light' ? 'dark' : 'light';
+  const map = new Map<
+    string,
+    { piece: Piece; minAttackerVal: number; defended: boolean; row: number; col: number }
+  >();
+
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      const p = board[r][c];
+      if (!p || p.side !== oppSide) continue;
+      const minAtk = getMinAttackerValue(board, r, c, attackerSide);
+      if (minAtk === Infinity) continue;
+      const defended = isSquareAttackedBy(board, r, c, oppSide);
+      const qualifies =
+        p.type === 'kale' || !defended || minAtk < PIECE_VALUES[p.type];
+      if (qualifies) {
+        map.set(`${r},${c}`, { piece: p, minAttackerVal: minAtk, defended, row: r, col: c });
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Detects genuine, HIGH-QUALITY Forks / Double Attacks where:
+ * 1. The move creates a true double threat (either the moved piece directly attacks 2+
+ *    qualifying targets, OR it reveals 2+ brand-new discovered threats — never pairing an
+ *    already-existing threat with a random poke).
+ * 2. The forking piece is either UNCAPTURABLE, OR every legal capture of the forking piece
+ *    LOSES THE GAME for the opponent (drops their Castle or causes crushing decisive loss).
+ * 3. It threatens meaningful material: Castle + valuable/undefended piece, OR 2+ pieces
+ *    where even the SECOND-best target is worth at least 200 cp (Guard/Hopper/Kama/Gunner+).
+ * 4. Even after the opponent's best legal defense/escape reply, we still win the Castle or
+ *    clear decisive material (the opponent cannot cleanly save both targets).
+ */
+function detectForkTactic(
+  boardBefore: (Piece | null)[][],
+  boardAfter: (Piece | null)[][],
+  move: Move,
+  side: Side,
+  historyAfter: import('../types/game').MoveRecord[] = [],
+  allowNestedReplyCheck = true
+): ForkDetectionResult {
+  const oppSide: Side = side === 'light' ? 'dark' : 'light';
+  const sign = side === 'light' ? 1 : -1;
+  const empty: ForkDetectionResult = {
+    isFork: false,
+    targets: [],
+    includesCastle: false,
+    isDoubleAttack: false,
+    forkerUncapturable: false,
+    captureLosesCastle: false,
+    captureLosesGame: false,
+    guaranteedGainCp: 0,
+  };
+
+  if (move.piece.type === 'kale') return empty;
+
+  const ownKaleAfter = findKale(boardAfter, side);
+  if (ownKaleAfter && isSquareAttackedBy(boardAfter, ownKaleAfter.row, ownKaleAfter.col, oppSide)) {
+    return empty;
+  }
+
+  // Compute enemy targets specifically attacked by the moved piece from its new square
+  const movedPieceMoves = getMovesForPiece(boardAfter, move.to, true);
+  const directAttackKeys = new Set<string>();
+  for (const m of movedPieceMoves) {
+    const caps = getMoveCapturedPieces(m);
+    if (caps.length === 0) continue;
+    const capCoords =
+      m.capturedCoords && m.capturedCoords.length > 0 ? m.capturedCoords : [m.to];
+    for (const cc of capCoords) {
+      const target = boardAfter[cc.row]?.[cc.col];
+      if (target && target.side === oppSide) {
+        directAttackKeys.add(`${cc.row},${cc.col}`);
+      }
+    }
+  }
+
+  const threatsBefore = getPieceThreatTargets(boardBefore, side);
+  const threatsAfter = getPieceThreatTargets(boardAfter, side);
+
+  // Separate direct threats from moved piece vs newly revealed discovered threats
+  const directTargets: {
+    piece: Piece;
+    key: string;
+    row: number;
+    col: number;
+    isNew: boolean;
+    defended: boolean;
+    minAttackerVal: number;
+  }[] = [];
+  const discoveredNewTargets: {
+    piece: Piece;
+    key: string;
+    row: number;
+    col: number;
+    isNew: boolean;
+    defended: boolean;
+    minAttackerVal: number;
+  }[] = [];
+
+  for (const [key, info] of threatsAfter.entries()) {
+    const isDirect = directAttackKeys.has(key);
+    const isNew = !threatsBefore.has(key);
+    const qualifies =
+      info.piece.type === 'kale' ||
+      !info.defended ||
+      info.minAttackerVal < PIECE_VALUES[info.piece.type];
+    if (!qualifies) continue;
+
+    if (isDirect) {
+      directTargets.push({ ...info, key, isNew });
+    } else if (isNew) {
+      discoveredNewTargets.push({ ...info, key, isNew });
+    }
+  }
+
+  // Reject fake "forks" where an already-existing threat is combined with a random new poke
+  let qualifyingTargets: typeof directTargets = [];
+  let isDoubleAttack = false;
+  if (directTargets.length >= 2) {
+    qualifyingTargets = [...directTargets];
+    // Include any genuinely new discovered threat too if present
+    for (const dt of discoveredNewTargets) {
+      if (!qualifyingTargets.some((q) => q.key === dt.key)) {
+        qualifyingTargets.push(dt);
+      }
+    }
+    isDoubleAttack = false;
+  } else if (directTargets.length >= 1 && discoveredNewTargets.length >= 1) {
+    // True discovered double attack: moved piece attacks one target AND uncovers a NEW threat
+    qualifyingTargets = [...directTargets, ...discoveredNewTargets];
+    isDoubleAttack = true;
+  } else if (discoveredNewTargets.length >= 2) {
+    qualifyingTargets = [...discoveredNewTargets];
+    isDoubleAttack = true;
+  } else {
+    return empty;
+  }
+
+  // Must actually create at least one new threat
+  if (!qualifyingTargets.some((t) => t.isNew)) return empty;
+
+  // Sort by tactical importance: Castle first, then highest piece value
+  qualifyingTargets.sort((a, b) => {
+    if (a.piece.type === 'kale') return -1;
+    if (b.piece.type === 'kale') return 1;
+    return PIECE_VALUES[b.piece.type] - PIECE_VALUES[a.piece.type];
+  });
+
+  const includesCastle = qualifyingTargets.some((t) => t.piece.type === 'kale');
+  const nonCastleTargets = qualifyingTargets.filter((t) => t.piece.type !== 'kale');
+
+  // Filter out trivial forks:
+  // - If Castle is forked, the OTHER target must be undefended or worth >= 200 (or attacking Castle + higher-value target)
+  // - If Castle is NOT forked, the SECOND-highest target must be worth >= 200 (so Gunner+Scout doesn't count as a brilliant fork!)
+  if (includesCastle) {
+    if (nonCastleTargets.length === 0) return empty;
+    const bestOther = nonCastleTargets[0];
+    const otherVal = PIECE_VALUES[bestOther.piece.type];
+    const otherRealGain = bestOther.defended
+      ? otherVal - bestOther.minAttackerVal
+      : otherVal;
+    if (otherRealGain < 200) return empty;
+  } else {
+    if (nonCastleTargets.length < 2) return empty;
+    const secondTarget = nonCastleTargets[1];
+    const firstTarget = nonCastleTargets[0];
+    const secondGain = secondTarget.defended
+      ? PIECE_VALUES[secondTarget.piece.type] - secondTarget.minAttackerVal
+      : PIECE_VALUES[secondTarget.piece.type];
+    const firstGain = firstTarget.defended
+      ? PIECE_VALUES[firstTarget.piece.type] - firstTarget.minAttackerVal
+      : PIECE_VALUES[firstTarget.piece.type];
+    if (secondGain < 200 || firstGain < 200) return empty;
+  }
+
+  // Only run heavy reply-tree verification at top level (prevents exponential recursion)
+  if (!allowNestedReplyCheck) {
+    return {
+      isFork: true,
+      targets: qualifyingTargets.slice(0, 3).map((t) => t.piece),
+      includesCastle,
+      isDoubleAttack,
+      forkerUncapturable: true,
+      captureLosesCastle: false,
+      captureLosesGame: false,
+      guaranteedGainCp: includesCastle
+        ? PIECE_VALUES[nonCastleTargets[0].piece.type]
+        : PIECE_VALUES[nonCastleTargets[1].piece.type],
+    };
+  }
+
+  // --- MANDATORY CHECK 1: Can the opponent capture the forking piece? ---
+  // In a brilliant fork, either NO enemy piece can take the forking piece,
+  // OR capturing it loses them the game (Castle falls / crushing decisive loss).
+  const movedValue = PIECE_VALUES[move.piece.type];
+  const moveCapturedValue = getMoveCapturedPieces(move).reduce(
+    (sum, p) => sum + PIECE_VALUES[p.type],
+    0
+  );
+  const oppMoves = getAllLegalMoves(boardAfter, oppSide, false, historyAfter);
+  const oppCapturesOnForker = oppMoves.filter((om) => {
+    if (om.to.row === move.to.row && om.to.col === move.to.col) return true;
+    return Boolean(
+      om.capturedCoords?.some((cc) => cc.row === move.to.row && cc.col === move.to.col)
+    );
+  });
+
+  // Also abort immediately if opponent can capture our own Castle right now
+  for (const om of oppMoves) {
+    if (getMoveCapturedPieces(om).some((c) => c.type === 'kale')) {
+      return empty;
+    }
+  }
+
+  const evalBeforeMover = evaluateBoardForLight(boardBefore) * sign;
+  const forkerUncapturable = oppCapturesOnForker.length === 0;
+  let captureLosesCastle = false;
+  let captureLosesGame = false;
+
+  if (!forkerUncapturable) {
+    let allLoseCastle = true;
+    let allCrushed = true;
+
+    for (const oppCap of oppCapturesOnForker) {
+      const boardIfCaptured = applyMove(boardAfter, oppCap);
+      const ourReplies = getAllLegalMoves(boardIfCaptured, side, false);
+
+      let winsCastle = false;
+      let bestReplyNetAfterLoss = -Infinity;
+      let bestReplyEval = -Infinity;
+
+      for (const reply of ourReplies) {
+        const caps = getMoveCapturedPieces(reply);
+        if (caps.some((c) => c.type === 'kale')) {
+          winsCastle = true;
+          bestReplyNetAfterLoss = 100000;
+          break;
+        }
+        const replyBoard = applyMove(boardIfCaptured, reply);
+        const rOwnKale = findKale(replyBoard, side);
+        if (rOwnKale && isSquareAttackedBy(replyBoard, rOwnKale.row, rOwnKale.col, oppSide)) {
+          continue;
+        }
+        if (caps.length > 0) {
+          const rEx = evaluateExchangeNet(boardIfCaptured, reply);
+          const netAfterLoss = moveCapturedValue + rEx.netCentipawns - movedValue;
+          if (netAfterLoss > bestReplyNetAfterLoss) bestReplyNetAfterLoss = netAfterLoss;
+        }
+        const rEval = evaluateBoardForLight(replyBoard) * sign;
+        if (rEval > bestReplyEval) bestReplyEval = rEval;
+      }
+
+      if (!winsCastle) {
+        allLoseCastle = false;
+        // Simply trading evenly (netAfterLoss === 0) does NOT lose them the game!
+        // Require crushing decisive material win (+200 net after losing the forker) OR huge winning swing.
+        const crushed =
+          bestReplyNetAfterLoss >= 200 ||
+          bestReplyEval >= Math.max(450, evalBeforeMover + 300);
+        if (!crushed) {
+          allCrushed = false;
+        }
+      }
+    }
+
+    if (!allLoseCastle && !allCrushed) {
+      // Opponent can capture the forking piece safely or for an equal/acceptable trade!
+      return empty;
+    }
+    captureLosesCastle = allLoseCastle;
+    captureLosesGame = allLoseCastle || allCrushed;
+  }
+
+  // --- MANDATORY CHECK 2: Verify opponent cannot cleanly save ALL forked targets ---
+  const targetCoords = new Set(qualifyingTargets.map((t) => t.key));
+  const oppNonCaptureDefenses = oppMoves.filter((om) => {
+    const isCapForker =
+      (om.to.row === move.to.row && om.to.col === move.to.col) ||
+      Boolean(om.capturedCoords?.some((cc) => cc.row === move.to.row && cc.col === move.to.col));
+    if (isCapForker) return false;
+    // Check moves that move one of the threatened pieces, or threaten our Castle, or defend/interpose
+    const movesTarget = targetCoords.has(`${om.from.row},${om.from.col}`);
+    if (movesTarget) return true;
+    // Any capture might counter-attack or clear a defender
+    if (getMoveCapturedPieces(om).length > 0) return true;
+    const afterOpp = applyMove(boardAfter, om);
+    // Moves that threaten our Castle (zwischenzug!)
+    if (ownKaleAfter && isSquareAttackedBy(afterOpp, ownKaleAfter.row, ownKaleAfter.col, oppSide)) {
+      return true;
+    }
+    // Moves that cover or block a forked target
+    return qualifyingTargets.some((t) => {
+      const targetNow = afterOpp[t.row]?.[t.col];
+      if (!targetNow || targetNow.side !== oppSide) return false;
+      const beforeMinAtk = t.minAttackerVal;
+      const afterMinAtk = getMinAttackerValue(afterOpp, t.row, t.col, side);
+      const afterDefended = isSquareAttackedBy(afterOpp, t.row, t.col, oppSide);
+      return afterMinAtk > beforeMinAtk || (!t.defended && afterDefended);
+    });
+  });
+
+  // Track worst-case gain against opponent's best defense
+  let minGuaranteedGainCp = Infinity;
+  let opponentEscapesCleanly = false;
+
+  for (const defMove of oppNonCaptureDefenses) {
+    const boardAfterDef = applyMove(boardAfter, defMove);
+    const ourReplies = getAllLegalMoves(boardAfterDef, side, false);
+
+    let winsCastleAfterDef = false;
+    let bestGainAfterDef = -Infinity;
+
+    for (const reply of ourReplies) {
+      const caps = getMoveCapturedPieces(reply);
+      if (caps.some((c) => c.type === 'kale')) {
+        winsCastleAfterDef = true;
+        bestGainAfterDef = 100000;
+        break;
+      }
+      const replyBoard = applyMove(boardAfterDef, reply);
+      const rOwnKale = findKale(replyBoard, side);
+      if (rOwnKale && isSquareAttackedBy(replyBoard, rOwnKale.row, rOwnKale.col, oppSide)) {
+        continue;
+      }
+      if (caps.length > 0) {
+        const rEx = evaluateExchangeNet(boardAfterDef, reply);
+        if (rEx.netCentipawns > bestGainAfterDef) bestGainAfterDef = rEx.netCentipawns;
+      }
+    }
+
+    if (winsCastleAfterDef) {
+      continue;
+    }
+    if (bestGainAfterDef < minGuaranteedGainCp) {
+      minGuaranteedGainCp = bestGainAfterDef;
+    }
+    // If opponent found a defense leaving us with < 200 cp material gain, they escaped the fork!
+    if (bestGainAfterDef < 200) {
+      opponentEscapesCleanly = true;
+      break;
+    }
+  }
+
+  if (opponentEscapesCleanly) {
+    return empty;
+  }
+
+  const guaranteedGainCp =
+    minGuaranteedGainCp === Infinity
+      ? includesCastle
+        ? PIECE_VALUES[nonCastleTargets[0].piece.type]
+        : PIECE_VALUES[nonCastleTargets[1].piece.type]
+      : minGuaranteedGainCp;
+
+  return {
+    isFork: true,
+    targets: qualifyingTargets.slice(0, 3).map((t) => t.piece),
+    includesCastle,
+    isDoubleAttack,
+    forkerUncapturable,
+    captureLosesCastle,
+    captureLosesGame,
+    guaranteedGainCp,
+  };
+}
+
+interface SacrificeDetectionResult {
+  isSacrifice: boolean;
+  kind:
+    | 'none'
+    | 'castle_sacrifice'
+    | 'deflection'
+    | 'promotion_sacrifice'
+    | 'fork_sacrifice'
+    | 'castle_attack_sacrifice'
+    | 'positional_sacrifice';
+  winTarget: Piece | null;
+  acceptCount: number;
+  reasonEn?: string;
+  reasonTr?: string;
+}
+
+/**
+ * Detects sound, motivated sacrifices (mantıklı ve iyi fedalar):
+ * 1. castle_sacrifice: every capture loses the opponent's Castle immediately
+ * 2. deflection: pulling a defender/blocker off its square wins another piece
+ * 3. promotion_sacrifice: accepting clears a path to safely promote to Sqoot/Guardian/Frog
+ * 4. fork_sacrifice: accepting allows a winning fork / double attack reply
+ * 5. castle_attack_sacrifice: accepting exposes the enemy Castle to a strong direct attack
+ * 6. positional_sacrifice: material offer backed by strong tactical/positional compensation
+ */
+function detectLogicalSacrifice(
+  boardAfter: (Piece | null)[][],
+  move: Move,
+  side: Side,
+  exchangeNetCp: number,
+  evalBeforeMover: number,
+  historyAfter: import('../types/game').MoveRecord[]
+): SacrificeDetectionResult {
+  const none: SacrificeDetectionResult = {
+    isSacrifice: false,
+    kind: 'none',
+    winTarget: null,
+    acceptCount: 0,
+  };
+
+  if (move.piece.type === 'kale') return none;
+  const oppSide: Side = side === 'light' ? 'dark' : 'light';
+  const sign = side === 'light' ? 1 : -1;
+  const movedValue = PIECE_VALUES[move.piece.type];
+
+  // Find every legal opponent move that captures our moved piece on move.to
+  const oppMoves = getAllLegalMoves(boardAfter, oppSide, false, historyAfter);
+  const oppCapturesOnDest = oppMoves.filter((om) => {
+    if (om.to.row === move.to.row && om.to.col === move.to.col) return true;
+    return Boolean(
+      om.capturedCoords?.some((cc) => cc.row === move.to.row && cc.col === move.to.col)
+    );
+  });
+
+  if (oppCapturesOnDest.length === 0) return none;
+
+  const evalAfterSac = evaluateBoardForLight(boardAfter) * sign;
+
+  // Track whether the sacrifice holds up across ALL legal opponent captures onto move.to
+  let allWinCastle = true;
+  let allHaveDeflection = true;
+  let allWinPromotion = true;
+  let allWinFork = true;
+  let allAttackCastle = true;
+  let allCrushMaterial = true;
+  let primaryWinTarget: Piece | null = null;
+  let promoType: PieceType | null = null;
+
+  for (const oppCap of oppCapturesOnDest) {
+    const boardIfAccepted = applyMove(boardAfter, oppCap);
+    const ourReplies = getAllLegalMoves(boardIfAccepted, side, false);
+    const oppOriginEmpty = boardIfAccepted[oppCap.from.row][oppCap.from.col] === null;
+
+    let replyWinsCastle = false;
+    let replyDeflects = false;
+    let replyPromotes = false;
+    let replyForks = false;
+    let replyAttacksCastle = false;
+    let bestReplyGain = -Infinity;
+    let bestReplyTarget: Piece | null = null;
+    let bestReplyEval = -Infinity;
+
+    for (const reply of ourReplies) {
+      const caps = getMoveCapturedPieces(reply);
+      const isCastleWin = caps.some((c) => c.type === 'kale');
+      if (isCastleWin) {
+        replyWinsCastle = true;
+        replyDeflects = true;
+        bestReplyTarget = caps.find((c) => c.type === 'kale') ?? null;
+        bestReplyGain = 100000;
+        break;
+      }
+
+      const capSum = caps.reduce((s, c) => s + PIECE_VALUES[c.type], 0);
+      const hitsDifferentSquare =
+        reply.to.row !== move.to.row || reply.to.col !== move.to.col;
+      const replyBoard = applyMove(boardIfAccepted, reply);
+
+      // Promotion payoff: accepting opens a safe promotion to Sqoot/Guardian/Frog
+      if (reply.promotion) {
+        const promoEx = evaluateExchangeNet(boardIfAccepted, reply);
+        if (promoEx.netCentipawns >= -100) {
+          replyPromotes = true;
+          if (!promoType) promoType = reply.promotion;
+          if (!bestReplyTarget) {
+            bestReplyTarget = { id: 'promo', type: reply.promotion, side };
+          }
+        }
+      }
+
+      // Direct Castle-attack payoff: reply exposes/attacks the enemy Castle safely
+      if (reply.piece.type !== 'kale') {
+        const oppKale = findKale(replyBoard, oppSide);
+        const ownKale = findKale(replyBoard, side);
+        if (
+          oppKale &&
+          ownKale &&
+          !isSquareAttackedBy(replyBoard, ownKale.row, ownKale.col, oppSide) &&
+          isSquareAttackedBy(replyBoard, oppKale.row, oppKale.col, side)
+        ) {
+          const attEx = evaluateExchangeNet(boardIfAccepted, reply);
+          const oppCanCaptureAttacker = isSquareAttackedBy(
+            replyBoard,
+            reply.to.row,
+            reply.to.col,
+            oppSide
+          );
+          if (!oppCanCaptureAttacker || attEx.netCentipawns >= 0) {
+            replyAttacksCastle = true;
+            if (!bestReplyTarget) {
+              bestReplyTarget = { id: 'castle-threat', type: 'kale', side: oppSide };
+            }
+          }
+        }
+      }
+
+      // Fork payoff after accepting the sacrifice
+      if (exchangeNetCp <= -100 && reply.piece.type !== 'kale') {
+        const rFork = detectForkTactic(boardIfAccepted, replyBoard, reply, side, [], false);
+        if (rFork.isFork && (rFork.includesCastle || rFork.targets.length >= 2)) {
+          const rEx = evaluateExchangeNet(boardIfAccepted, reply);
+          if (rEx.netCentipawns >= 0) {
+            replyForks = true;
+            if (!bestReplyTarget && rFork.targets.length > 0) {
+              bestReplyTarget = rFork.targets[0];
+            }
+          }
+        }
+      }
+
+      if (capSum > 0) {
+        const replyEx = evaluateExchangeNet(boardIfAccepted, reply);
+        const netAfterSac = replyEx.netCentipawns - movedValue;
+        const materialEval = evaluateBoardForLight(replyBoard) * sign;
+
+        if (
+          hitsDifferentSquare &&
+          oppOriginEmpty &&
+          (replyEx.netCentipawns >= 200 || netAfterSac >= 100)
+        ) {
+          replyDeflects = true;
+        }
+        if (replyEx.netCentipawns > bestReplyGain) {
+          bestReplyGain = replyEx.netCentipawns;
+          bestReplyTarget = caps[0];
+        }
+        if (materialEval > bestReplyEval) {
+          bestReplyEval = materialEval;
+        }
+      }
+    }
+
+    if (!replyWinsCastle) {
+      allWinCastle = false;
+      if (!replyDeflects) allHaveDeflection = false;
+      if (!replyPromotes) allWinPromotion = false;
+      if (!replyForks) allWinFork = false;
+      if (!replyAttacksCastle) allAttackCastle = false;
+
+      const crushed =
+        bestReplyGain >= movedValue + 100 ||
+        (replyDeflects && bestReplyGain >= movedValue) ||
+        replyPromotes ||
+        replyForks ||
+        (exchangeNetCp <= -100 && bestReplyEval >= Math.max(150, evalBeforeMover + 80)) ||
+        (exchangeNetCp <= -100 && bestReplyEval >= evalAfterSac + movedValue + 80);
+      if (!crushed) {
+        allCrushMaterial = false;
+      }
+    }
+
+    if (!primaryWinTarget && bestReplyTarget) {
+      primaryWinTarget = bestReplyTarget;
+    }
+  }
+
+  if (allWinCastle) {
+    return {
+      isSacrifice: true,
+      kind: 'castle_sacrifice',
+      winTarget: primaryWinTarget,
+      acceptCount: oppCapturesOnDest.length,
+    };
+  }
+
+  if (allCrushMaterial && allHaveDeflection && primaryWinTarget) {
+    return {
+      isSacrifice: true,
+      kind: 'deflection',
+      winTarget: primaryWinTarget,
+      acceptCount: oppCapturesOnDest.length,
+    };
+  }
+
+  if (allWinPromotion && exchangeNetCp <= -100) {
+    return {
+      isSacrifice: true,
+      kind: 'promotion_sacrifice',
+      winTarget: promoType ? { id: 'promo', type: promoType, side } : primaryWinTarget,
+      acceptCount: oppCapturesOnDest.length,
+    };
+  }
+
+  if (allWinFork && exchangeNetCp <= -100) {
+    return {
+      isSacrifice: true,
+      kind: 'fork_sacrifice',
+      winTarget: primaryWinTarget,
+      acceptCount: oppCapturesOnDest.length,
+    };
+  }
+
+  if (allAttackCastle && exchangeNetCp <= -100) {
+    return {
+      isSacrifice: true,
+      kind: 'castle_attack_sacrifice',
+      winTarget: primaryWinTarget,
+      acceptCount: oppCapturesOnDest.length,
+    };
+  }
+
+  if (allCrushMaterial && exchangeNetCp <= -100 && primaryWinTarget) {
+    return {
+      isSacrifice: true,
+      kind: 'positional_sacrifice',
+      winTarget: primaryWinTarget,
+      acceptCount: oppCapturesOnDest.length,
+    };
+  }
+
+  return none;
+}
+
 const ERROR_RANK: Record<MoveClassification, number> = {
   book: 0,
   brilliant: 0,
@@ -221,7 +859,8 @@ export async function analyzeGameAsync(
   history: MoveRecord[],
   openings: OpeningDefinition[],
   onProgress?: (completed: number, total: number) => void,
-  isCancelled?: () => boolean
+  isCancelled?: () => boolean,
+  initialBoardOverride?: (Piece | null)[][]
 ): Promise<MatchAnalysisSummary | null> {
   const { plyOpeningNames, matchedOpeningName } = classifyOpeningPlies(history, openings);
   const plies: AnalyzedPly[] = [];
@@ -232,7 +871,9 @@ export async function analyzeGameAsync(
   const lightLosses: number[] = [];
   const darkLosses: number[] = [];
 
-  let boardBefore = createInitialBoard();
+  let boardBefore = initialBoardOverride
+    ? initialBoardOverride.map((r) => r.map((c) => (c ? { ...c } : null)))
+    : createInitialBoard();
 
   for (let i = 0; i < history.length; i++) {
     if (isCancelled?.()) return null;
@@ -343,21 +984,95 @@ export async function analyzeGameAsync(
     const capturedPts = Math.round(exchange.capturedValue / 100);
     const netTradePts = Math.round(exchange.netCentipawns / 100);
 
-    // Genuine Sacrifice (!!) check:
-    // Moved piece (>= 2 pts) lands on a square where the opponent can win material,
-    // yet the engine proves it is essentially top-engine accurate (cpLoss <= 10) AND holds/wins a clear advantage (+140+).
-    const wasSacrifice =
+    const evalBeforeLightApprox = evaluateBoardForLight(boardBefore) * sign;
+
+    // Concrete Tactical Detectors for Brilliant (!!) moves:
+    // 1. Strict verified Fork / Double Attack: uncapturable forker (or capturing it loses them the game)
+    //    AND opponent cannot cleanly save both targets.
+    const forkInfo =
+      !bookOpening && !isOwnCastleThreatened && !winsByCapturingEnemyCastle
+        ? detectForkTactic(
+            boardBefore,
+            record.boardAfter,
+            record.move,
+            side,
+            history.slice(0, i + 1),
+            true
+          )
+        : {
+            isFork: false,
+            targets: [] as Piece[],
+            includesCastle: false,
+            isDoubleAttack: false,
+            forkerUncapturable: false,
+            captureLosesCastle: false,
+            captureLosesGame: false,
+            guaranteedGainCp: 0,
+          };
+
+    // 2. Logical Deflection / Clearance / Decoy Sacrifice (including offering a piece to deflect a defender)
+    const sacInfo =
+      !bookOpening && !isOwnCastleThreatened && !winsByCapturingEnemyCastle && !isRoutineRecapture
+        ? detectLogicalSacrifice(
+            record.boardAfter,
+            record.move,
+            side,
+            exchange.netCentipawns,
+            evalBeforeLightApprox,
+            history.slice(0, i + 1)
+          )
+        : { isSacrifice: false, kind: 'none' as const, winTarget: null, acceptCount: 0 };
+
+    // Engine-verified general sacrifice fallback:
+    // Any sound material offer (including Scouts) that stays strong (low cpLoss & non-losing eval)
+    // AND has a clear tactical/positional reason behind it (promotion, Castle pressure, fork, or standout engine choice).
+    const hasEngineSacReason =
+      onlyMoveGap >= 25 ||
+      isEnemyCastleThreatened ||
+      !!record.move.promotion ||
+      forkInfo.isFork ||
+      playedScoreForMover >= evalBeforeLightApprox + 60;
+
+    const isEngineVerifiedSacrifice =
       !bookOpening &&
       !isOwnCastleThreatened &&
       !isRoutineRecapture &&
+      !winsByCapturingEnemyCastle &&
       record.move.piece.type !== 'kale' &&
-      exchange.movedValue >= 200 &&
+      exchange.movedValue >= 100 &&
       exchange.opponentCanRecapture &&
       exchange.netCentipawns <= -100 &&
-      cpLoss <= 10 &&
-      playedScoreForMover >= 140 &&
-      (onlyMoveGap >= 45 || isEnemyCastleThreatened || !!record.move.promotion) &&
+      cpLoss <= 55 &&
+      playedScoreForMover >= 50 &&
+      hasEngineSacReason &&
       effectiveBestMove !== null;
+
+    // Only mark genuinely GOOD forks as Brilliant (!!):
+    // - Must pass strict uncapturable / game-losing-capture + no-escape verification in detectForkTactic
+    // - Must actually be one of the strongest moves (cpLoss <= 25, or <= 45 for Castle forks)
+    // - Must leave the mover clearly winning/improving (playedScoreForMover >= 150, or big turnaround)
+    const isWinningFork =
+      forkInfo.isFork &&
+      !isRoutineRecapture &&
+      (forkInfo.forkerUncapturable || forkInfo.captureLosesGame) &&
+      ((forkInfo.includesCastle &&
+        cpLoss <= 45 &&
+        (playedScoreForMover >= 100 || playedScoreForMover >= evalBeforeLightApprox + 150)) ||
+        (cpLoss <= 25 &&
+          (playedScoreForMover >= 150 || playedScoreForMover >= evalBeforeLightApprox + 150)));
+
+    const isGoodLogicalSacrifice =
+      sacInfo.isSacrifice &&
+      ((sacInfo.kind === 'castle_sacrifice' &&
+        playedScoreForMover >= -40 &&
+        cpLoss <= 120) ||
+        (cpLoss <= 65 &&
+          (playedScoreForMover >= 40 ||
+            playedScoreForMover >= evalBeforeLightApprox - 40)));
+
+    const isBrilliantSacrifice = isGoodLogicalSacrifice || isEngineVerifiedSacrifice;
+
+    const wasSacrifice = isBrilliantSacrifice || isWinningFork;
 
     // Great (!): critical "only move" far stronger than 2nd-best, or a sharp non-trivial Castle rescue
     const isOnlyMove =
@@ -488,8 +1203,54 @@ export async function analyzeGameAsync(
     let tacticalNoteTr = '';
 
     if (classification === 'brilliant') {
-      tacticalNote = `Brilliant (!!) sacrifice! Offering the ${PIECE_NAME_EN[record.move.piece.type]} (${movedPts}) opens decisive tactical play.`;
-      tacticalNoteTr = `Mükemmel Feda (!!)! ${movedPts} puanlık ${PIECE_NAME_TR[record.move.piece.type]} fedasıyla rakibin savunmasını kıran keskin hamle.`;
+      const targetNamesEn = forkInfo.targets.map((t) => PIECE_NAME_EN[t.type]).join(' & ');
+      const targetNamesTr = forkInfo.targets.map((t) => PIECE_NAME_TR[t.type]).join(' ve ');
+      const winNameEn = sacInfo.winTarget ? PIECE_NAME_EN[sacInfo.winTarget.type] : 'material';
+      const winNameTr = sacInfo.winTarget ? PIECE_NAME_TR[sacInfo.winTarget.type] : 'materyal';
+
+      const forkSafetyEn = forkInfo.captureLosesCastle
+        ? 'If the opponent captures the forking piece, their Castle falls immediately.'
+        : forkInfo.captureLosesGame
+          ? 'Capturing the forking piece loses the game decisively.'
+          : 'The forking piece cannot be captured.';
+      const forkSafetyTr = forkInfo.captureLosesCastle
+        ? 'Rakip çatal atan taşı alırsa Kalesi anında düşer.'
+        : forkInfo.captureLosesGame
+          ? 'Rakip çatal atan taşı alırsa büyük kayıpla maçı kaybeder.'
+          : 'Çatal atan taş alınamaz durumda.';
+
+      if (isWinningFork && isBrilliantSacrifice) {
+        tacticalNote = `Brilliant (!!) sacrifice & fork! Threatens ${targetNamesEn} simultaneously. ${forkSafetyEn}`;
+        tacticalNoteTr = `Mükemmel Feda ve Çatal (!!)! Aynı anda ${targetNamesTr} taşlarını tehdit ediyor. ${forkSafetyTr}`;
+      } else if (isWinningFork) {
+        tacticalNote = forkInfo.isDoubleAttack
+          ? `Brilliant (!!) double attack! Threatens ${targetNamesEn} at the same time — the opponent cannot save both. ${forkSafetyEn}`
+          : `Brilliant (!!) fork! The ${PIECE_NAME_EN[record.move.piece.type]} threatens ${targetNamesEn} simultaneously. ${forkSafetyEn}`;
+        tacticalNoteTr = forkInfo.isDoubleAttack
+          ? `Mükemmel Çifte Tehdit (!!)! Aynı anda ${targetNamesTr} taşlarını hedef aldı — rakip ikisini birden kurtaramaz. ${forkSafetyTr}`
+          : `Mükemmel Çatal (!!)! ${PIECE_NAME_TR[record.move.piece.type]} aynı anda ${targetNamesTr} taşlarını tehdit ediyor. ${forkSafetyTr}`;
+      } else if (sacInfo.kind === 'castle_sacrifice') {
+        tacticalNote = `Brilliant (!!) deflection sacrifice! If the opponent captures the ${PIECE_NAME_EN[record.move.piece.type]}, their Castle falls immediately.`;
+        tacticalNoteTr = `Mükemmel Saptırma Fedası (!!)! Rakip ${PIECE_NAME_TR[record.move.piece.type]} taşını alırsa Kalesi anında düşer, almazsa savunması çöker.`;
+      } else if (sacInfo.kind === 'deflection') {
+        tacticalNote = `Brilliant (!!) deflection sacrifice! Luring the defender away by offering the ${PIECE_NAME_EN[record.move.piece.type]} wins the ${winNameEn}.`;
+        tacticalNoteTr = `Mükemmel Saptırma Fedası (!!)! ${PIECE_NAME_TR[record.move.piece.type]} taşıyla rakip savunmacıyı uzaklaştırıp ${winNameTr} taşını düşüren keskin hamle.`;
+      } else if (sacInfo.kind === 'promotion_sacrifice') {
+        tacticalNote = `Brilliant (!!) promotion sacrifice! Offering the ${PIECE_NAME_EN[record.move.piece.type]} opens a winning promotion into a ${winNameEn}.`;
+        tacticalNoteTr = `Mükemmel Terfi Fedası (!!)! ${PIECE_NAME_TR[record.move.piece.type]} fedasıyla ${winNameTr} terfisinin önünü açan mantıklı hamle.`;
+      } else if (sacInfo.kind === 'fork_sacrifice') {
+        tacticalNote = `Brilliant (!!) sacrifice setup! If the opponent captures the ${PIECE_NAME_EN[record.move.piece.type]}, you strike back with a winning fork.`;
+        tacticalNoteTr = `Mükemmel Çatal Fedası (!!)! Rakip ${PIECE_NAME_TR[record.move.piece.type]} taşını alırsa kazançlı bir çatalla karşılık veriliyor.`;
+      } else if (sacInfo.kind === 'castle_attack_sacrifice') {
+        tacticalNote = `Brilliant (!!) attacking sacrifice! Offering the ${PIECE_NAME_EN[record.move.piece.type]} breaks open the enemy Castle's defenses.`;
+        tacticalNoteTr = `Mükemmel Kale Baskısı Fedası (!!)! ${PIECE_NAME_TR[record.move.piece.type]} fedasıyla rakip Kalenin savunmasını açıp doğrudan tehdit kuruyor.`;
+      } else if (record.move.promotion && exchange.netCentipawns <= -100) {
+        tacticalNote = `Brilliant (!!) promotion sacrifice! Giving up the ${PIECE_NAME_EN[record.move.piece.type]} secures a decisive ${PIECE_NAME_EN[record.move.promotion]} promotion.`;
+        tacticalNoteTr = `Mükemmel Terfi Fedası (!!)! ${PIECE_NAME_TR[record.move.promotion]} terfisi uğruna yapılan mantıklı ve kazançlı feda.`;
+      } else {
+        tacticalNote = `Brilliant (!!) sacrifice! Offering the ${PIECE_NAME_EN[record.move.piece.type]} (${movedPts}) creates decisive tactical compensation.`;
+        tacticalNoteTr = `Mükemmel Feda (!!)! ${movedPts} puanlık ${PIECE_NAME_TR[record.move.piece.type]} fedasının arkasında güçlü taktik ve pozisyonel kazanç var.`;
+      }
     } else if (classification === 'great') {
       if (wasOwnCastleThreatenedBefore && !isOwnCastleThreatened) {
         tacticalNote = 'Great move (!)! The only defense that neutralizes the Castle threat.';

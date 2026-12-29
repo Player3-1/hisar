@@ -100,9 +100,9 @@ export const PIECE_INFO: Record<
     name: 'Guardian',
     shortCode: 'Gu',
     points: 7,
-    summary: 'Promoted Guard sweeping the full length of ranks and files, capturing every enemy it passes over.',
-    moveRule: 'Slides 1 to 6 squares horizontally or vertically (blocked only by friendly pieces).',
-    captureRule: 'Passes over and captures all enemy pieces along its horizontal or vertical path, including on its landing square.',
+    summary: 'Promoted Guard commanding unlimited range in all 8 directions without jumping.',
+    moveRule: 'Slides any number of squares horizontally, vertically, or diagonally (blocked by any piece).',
+    captureRule: 'Captures the first enemy piece along any horizontal, vertical, or diagonal line.',
   },
   frog: {
     name: 'Frog',
@@ -541,36 +541,33 @@ export function getMovesForPiece(
       [1, 0],
       [0, -1],
       [0, 1],
+      [-1, -1],
+      [-1, 1],
+      [1, -1],
+      [1, 1],
     ];
     for (const [dr, dc] of dirs) {
-      const enemiesPassed: { piece: Piece; coord: Coord }[] = [];
       for (let step = 1; step < BOARD_SIZE; step++) {
         const nr = row + dr * step;
         const nc = col + dc * step;
         if (!inBounds(nr, nc)) break;
         const target = board[nr][nc];
-        if (target && target.side === piece.side) {
-          break; // blocked only by friendly pieces
-        }
-        if (target && target.side !== piece.side) {
-          enemiesPassed.push({ piece: target, coord: { row: nr, col: nc } });
-        }
-        if (enemiesPassed.length > 0) {
-          const kaleHit = enemiesPassed.find((e) => e.piece.type === 'kale');
+        if (!target) {
           moves.push({
             from,
             to: { row: nr, col: nc },
             piece,
-            captured: kaleHit ? kaleHit.piece : enemiesPassed[enemiesPassed.length - 1].piece,
-            capturedList: enemiesPassed.map((e) => e.piece),
-            capturedCoords: enemiesPassed.map((e) => e.coord),
           });
         } else {
-          moves.push({
-            from,
-            to: { row: nr, col: nc },
-            piece,
-          });
+          if (target.side !== piece.side) {
+            moves.push({
+              from,
+              to: { row: nr, col: nc },
+              piece,
+              captured: target,
+            });
+          }
+          break; // blocked by any piece (cannot jump over)
         }
       }
     }

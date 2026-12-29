@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizeOpeningPayload } from './src/utils/openingValidation';
-import { TACTICAL_PUZZLES } from './src/engine/puzzles';
+import { TACTICAL_PUZZLES, getPuzzleDifficulty } from './src/engine/puzzles';
 import {
   PIECE_VALUES,
   applyMove,
   createInitialBoard,
   findKale,
   findMatchingOpening,
+  formatMoveNotation,
   getMoveCapturedPieces,
   getMovesForPiece,
   getOpeningMatchDetails,
@@ -24,6 +25,7 @@ import {
 import { getStepOptions } from './src/engine/openings';
 import { analyzeGameAsync, classifyOpeningPlies, reconstructMatchHistory } from './src/engine/analysis';
 import { OpeningDefinition } from './src/types/game';
+import { withPlayerProofLock } from './src/services/proofQueue';
 
 // Phase 0 / Dirty Dozen Verification Suite
 const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
@@ -222,9 +224,11 @@ assert.equal(sanitized.variants?.[0].steps.length, 2);
   assert.equal(afterCastling[6][6], null, 'Gunner start square must be empty');
 }
 
-// 4. Verify all 25 Tactical Puzzles are 100% legal and end with opponent Castle captured
-assert.equal(TACTICAL_PUZZLES.length, 25, 'Expected 25 tactical puzzles');
+// 4. Verify all 40 Tactical Puzzles are 100% legal and end with opponent Castle captured
+assert.equal(TACTICAL_PUZZLES.length, 40, 'Expected 40 tactical puzzles');
+const diffCounts = { easy: 0, medium: 0, hard: 0, master: 0 };
 for (const pz of TACTICAL_PUZZLES) {
+  diffCounts[getPuzzleDifficulty(pz)]++;
   let board = pz.board.map((r) => r.map((c) => (c ? { ...c } : null)));
   const oppSide = pz.playerSide === 'light' ? 'dark' : 'light';
 
@@ -623,7 +627,7 @@ const adminOpeningWithBranches: OpeningDefinition = {
     assert.deepEqual(guardPromoChoices, ['guardian']);
   }
 
-  // 10. Verify Guardian piece value (7 pts), exclusive Guard->Guardian promotion, full orthogonal sweep-capture & X-ray attacks
+  // 10. Verify Guardian piece value (7 pts), exclusive Guard->Guardian promotion, unlimited 8-direction sliding WITHOUT jumping
   {
     assert.equal(PIECE_VALUES.guardian, 700, 'Guardian value must be 7 points (700 centipawns)');
 
@@ -636,56 +640,52 @@ const adminOpeningWithBranches: OpeningDefinition = {
     const afterGuardPromo = applyMove(darkGuardPromo, darkGuardMoves[0]);
     assert.equal(afterGuardPromo[6][2]?.type, 'guardian');
 
-    // Full horizontal & vertical range (1..6), sweep capture over multiple enemies, blocked only by friendly piece
+    // Full 8-direction range (1..6), STOPS on first enemy or friendly piece (no jumping/sweeping!)
     const gBoard = Array.from({ length: 7 }, () => Array(7).fill(null));
     gBoard[6][0] = { type: 'guardian', side: 'light', id: 'l-gu' };
-    gBoard[4][0] = { type: 'oncu', side: 'dark', id: 'd-e1' }; // enemy 2 up
-    gBoard[2][0] = { type: 'kama', side: 'dark', id: 'd-e2' }; // enemy 4 up
-    gBoard[6][2] = { type: 'oncu', side: 'dark', id: 'd-h1' }; // enemy 2 right
+    gBoard[4][0] = { type: 'oncu', side: 'dark', id: 'd-e1' }; // enemy 2 up (stops here!)
+    gBoard[2][0] = { type: 'kama', side: 'dark', id: 'd-e2' }; // behind d-e1 (unreachable!)
     gBoard[6][4] = { type: 'muhafiz', side: 'light', id: 'l-block' }; // friendly 4 right (blocks col 4..6)
 
     const gMoves = getMovesForPiece(gBoard, { row: 6, col: 0 }, true);
-    // Sweep all the way from (6,0) to (0,0) capturing BOTH enemies along the way
-    const sweepTop = gMoves.find((m) => m.to.row === 0 && m.to.col === 0);
-    assert.ok(sweepTop, 'Guardian must reach full vertical distance of 6 squares');
-    assert.equal(sweepTop!.capturedList?.length, 2, 'Guardian must sweep-capture both enemy pieces passed over');
-    const afterSweepTop = applyMove(gBoard, sweepTop!);
-    assert.equal(afterSweepTop[4][0], null, 'Passed enemy at (4,0) must be cleared');
-    assert.equal(afterSweepTop[2][0], null, 'Passed enemy at (2,0) must be cleared');
-    assert.equal(afterSweepTop[0][0]?.type, 'guardian', 'Guardian must land at (0,0)');
+    // Vertical: captures (4,0) and MUST NOT pass over it
+    const capFirst = gMoves.find((m) => m.to.row === 4 && m.to.col === 0);
+    assert.ok(capFirst, 'Guardian must capture first enemy vertically');
+    assert.equal(capFirst!.captured?.type, 'oncu');
+    assert.equal(capFirst!.capturedList, undefined, 'Guardian must not sweep-capture multiple pieces');
+    assert.equal(
+      gMoves.some((m) => m.to.row < 4 && m.to.col === 0),
+      false,
+      'Guardian must NOT jump over enemy piece vertically'
+    );
 
-    // Horizontal sweep past enemy stops before friendly blocker at (6,4)
-    const sweepRight = gMoves.find((m) => m.to.row === 6 && m.to.col === 3);
-    assert.ok(sweepRight, 'Guardian must pass over enemy horizontally and land before friendly piece');
-    assert.equal(sweepRight!.capturedList?.length, 1);
+    // Diagonal: unlimited range from (6,0) all the way to (0,6) (distance 6!)
+    const diagFar = gMoves.find((m) => m.to.row === 0 && m.to.col === 6);
+    assert.ok(diagFar, 'Guardian must reach full diagonal distance of 6 squares');
+
+    // Horizontal: blocked by friendly piece at (6,4)
     assert.equal(
       gMoves.some((m) => m.to.row === 6 && m.to.col >= 4),
       false,
-      'Guardian must be blocked by friendly piece'
+      'Guardian must be blocked by friendly piece horizontally'
     );
 
-    // Sweeping past an enemy Castle sets captured.type === 'kale'
-    const kaleSweepBoard = Array.from({ length: 7 }, () => Array(7).fill(null));
-    kaleSweepBoard[6][3] = { type: 'guardian', side: 'light', id: 'l-gu2' };
-    kaleSweepBoard[3][3] = { type: 'oncu', side: 'dark', id: 'd-screen' };
-    kaleSweepBoard[1][3] = { type: 'kale', side: 'dark', id: 'd-kale' };
-    const kaleSweepMove = getMovesForPiece(kaleSweepBoard, { row: 6, col: 3 }, true).find(
-      (m) => m.to.row === 0 && m.to.col === 3
-    );
-    assert.ok(kaleSweepMove);
-    assert.equal(kaleSweepMove!.captured?.type, 'kale', 'Sweeping past Castle must mark captured.type as kale');
-
-    // Attack detection: Guardian attacks through enemy blocker at distance 5, blocked by friendly piece
-    assert.equal(isSquareAttackedBy(kaleSweepBoard, 1, 3, 'light'), true, 'Guardian must attack through intervening enemy piece');
-    assert.equal(isSquareAttackedBy(kaleSweepBoard, 0, 3, 'light'), true, 'Guardian must attack distance 6 through enemies');
-    assert.equal(getMinAttackerValue(kaleSweepBoard, 1, 3, 'light'), 700, 'getMinAttackerValue must return 700 for Guardian');
+    // Attack detection: blocked by ANY piece (enemy or friendly), full range diagonally & orthogonally
+    const attackBoard = Array.from({ length: 7 }, () => Array(7).fill(null));
+    attackBoard[6][0] = { type: 'guardian', side: 'light', id: 'l-gu2' };
+    attackBoard[3][3] = { type: 'oncu', side: 'dark', id: 'd-diag-block' };
+    attackBoard[1][5] = { type: 'kale', side: 'dark', id: 'd-kale' };
+    assert.equal(isSquareAttackedBy(attackBoard, 3, 3, 'light'), true, 'Guardian attacks first enemy diagonally');
+    assert.equal(getMinAttackerValue(attackBoard, 3, 3, 'light'), 700, 'getMinAttackerValue returns 700 for Guardian');
+    assert.equal(isSquareAttackedBy(attackBoard, 1, 5, 'light'), false, 'Guardian MUST NOT attack through enemy blocker diagonally');
+    assert.equal(isSquareAttackedBy(gBoard, 2, 0, 'light'), false, 'Guardian MUST NOT attack through enemy blocker orthogonally');
     assert.equal(isSquareAttackedBy(gBoard, 6, 5, 'light'), false, 'Guardian must not attack through friendly blocker');
 
-    // Ensure Gunner STILL stops on enemy piece (does not inherit Guardian X-ray)
-    const gunnerCheck = Array.from({ length: 7 }, () => Array(7).fill(null));
-    gunnerCheck[6][3] = { type: 'topcu', side: 'light', id: 'l-gun' };
-    gunnerCheck[5][3] = { type: 'oncu', side: 'dark', id: 'd-shield' };
-    assert.equal(isSquareAttackedBy(gunnerCheck, 4, 3, 'light'), false, 'Gunner must remain blocked by enemy piece');
+    // Clear diagonal attack at distance 6
+    attackBoard[3][3] = null;
+    attackBoard[1][5] = null;
+    assert.equal(isSquareAttackedBy(attackBoard, 0, 6, 'light'), true, 'Guardian attacks full diagonal distance 6 when unblocked');
+    assert.equal(getMinAttackerValue(attackBoard, 0, 6, 'light'), 700);
   }
 
   // 11. Verify Frog piece value (6 pts), Hopper->Frog promotion, 1-step all 8 directions, 2-step diagonal jump & attack detection
@@ -904,6 +904,334 @@ const adminOpeningWithBranches: OpeningDefinition = {
       'Production build must bundle server.ts to server.js and start with node server.js'
     );
   }
+
+  // 14. Verify withPlayerProofLock serializes concurrent updates per player and recovers after errors
+  {
+    const events: string[] = [];
+    const t1 = withPlayerProofLock('alice', async () => {
+      events.push('t1-start');
+      await new Promise((r) => setTimeout(r, 25));
+      events.push('t1-end');
+      throw new Error('simulated failure');
+    });
+    const t2 = withPlayerProofLock('alice', async () => {
+      events.push('t2-start');
+      await new Promise((r) => setTimeout(r, 10));
+      events.push('t2-end');
+      return 'ok';
+    });
+    const t3 = withPlayerProofLock('bob', async () => {
+      events.push('bob-start');
+      return 'bob-ok';
+    });
+
+    const [r1, r2, r3] = await Promise.allSettled([t1, t2, t3]);
+    assert.equal(r1.status, 'rejected', 't1 should reject with its original error');
+    assert.equal(r2.status, 'fulfilled', 't2 must run cleanly after t1 fails');
+    assert.equal((r2 as PromiseFulfilledResult<string>).value, 'ok');
+    assert.equal(r3.status, 'fulfilled', 'Different player key must not be blocked');
+    assert.equal((r3 as PromiseFulfilledResult<string>).value, 'bob-ok');
+    assert.ok(
+      events.indexOf('t1-end') < events.indexOf('t2-start'),
+      `Expected t1-end before t2-start, got ${events.join(', ')}`
+    );
+  }
+
+  // 15. Verify difficulty tier coverage & Brilliant (!!) detection for Fork & Kama Deflection Sacrifice
+  {
+    assert.ok(diffCounts.easy > 0 && diffCounts.medium > 0 && diffCounts.hard > 0 && diffCounts.master > 0,
+      `Expected all 4 difficulty tiers populated, got ${JSON.stringify(diffCounts)}`);
+
+    // 15a. User's exact Kama deflection sacrifice scenario (pz-26-kama-deflection-shield)
+    const kamaPz = TACTICAL_PUZZLES.find((p) => p.id === 'pz-26-kama-deflection-shield');
+    assert.ok(kamaPz, 'pz-26-kama-deflection-shield must exist');
+    const step0 = kamaPz!.solution[0];
+    const kamaBoard = kamaPz!.board.map((r) => r.map((c) => (c ? { ...c } : null)));
+    const legalKamaMoves = getMovesForPiece(kamaBoard, step0.from, true);
+    const deflectMove = legalKamaMoves.find(
+      (m) => m.to.row === step0.to.row && m.to.col === step0.to.col
+    );
+    assert.ok(deflectMove, 'Kama deflection sacrifice move must be legal');
+    const afterDeflect = applyMove(kamaBoard, deflectMove!);
+    const deflectAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: deflectMove!,
+          notation: formatMoveNotation(deflectMove!),
+          boardAfter: afterDeflect,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      kamaBoard
+    );
+    assert.ok(deflectAnalysis && deflectAnalysis.plies.length === 1);
+    const deflectPly = deflectAnalysis!.plies[0];
+    assert.equal(
+      deflectPly.classification,
+      'brilliant',
+      `Expected Kama deflection sacrifice to be brilliant (!!), got ${deflectPly.classification}: ${deflectPly.tacticalNote}`
+    );
+
+    // 15b. Clean winning Fork (Kama slides diagonally 4,2 -> 2,4 forking Dark Castle 0,2 and undefended Gunner 0,6)
+    const emptyForkBoard = Array.from({ length: 7 }, () => Array(7).fill(null)) as (
+      | { id: string; type: 'kale' | 'kama' | 'topcu' | 'oncu'; side: 'light' | 'dark' }
+      | null
+    )[][];
+    emptyForkBoard[0][2] = { id: 'fk-dk', type: 'kale', side: 'dark' };
+    emptyForkBoard[0][6] = { id: 'fk-dt', type: 'topcu', side: 'dark' };
+    emptyForkBoard[4][2] = { id: 'fk-lk', type: 'kama', side: 'light' };
+    emptyForkBoard[6][0] = { id: 'fk-lka', type: 'kale', side: 'light' };
+    const forkCandidates = getMovesForPiece(emptyForkBoard, { row: 4, col: 2 }, true);
+    const forkMove = forkCandidates.find((m) => m.to.row === 2 && m.to.col === 4);
+    assert.ok(forkMove, 'Kama diagonal fork move (4,2 -> 2,4) must be legal');
+    const afterFork = applyMove(emptyForkBoard, forkMove!);
+    const forkAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: forkMove!,
+          notation: formatMoveNotation(forkMove!),
+          boardAfter: afterFork,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      emptyForkBoard
+    );
+    assert.ok(forkAnalysis && forkAnalysis.plies.length === 1);
+    const forkPly = forkAnalysis!.plies[0];
+    assert.equal(
+      forkPly.classification,
+      'brilliant',
+      `Expected Kama fork to be brilliant (!!), got ${forkPly.classification}: ${forkPly.tacticalNote}`
+    );
+
+    // 15c. Pointless sacrifice (hanging a Kama with zero tactical reason) must NOT be brilliant (!!)
+    const hangBoard = Array.from({ length: 7 }, () => Array(7).fill(null)) as (
+      | { id: string; type: 'kale' | 'kama' | 'topcu' | 'oncu'; side: 'light' | 'dark' }
+      | null
+    )[][];
+    hangBoard[0][3] = { id: 'h-dk', type: 'kale', side: 'dark' };
+    hangBoard[1][1] = { id: 'h-dt', type: 'topcu', side: 'dark' };
+    hangBoard[5][3] = { id: 'h-lk', type: 'kama', side: 'light' };
+    hangBoard[6][3] = { id: 'h-lka', type: 'kale', side: 'light' };
+    const hangMove = getMovesForPiece(hangBoard, { row: 5, col: 3 }, true).find(
+      (m) => m.to.row === 3 && m.to.col === 1
+    );
+    assert.ok(hangMove, 'Hanging move (5,3 -> 3,1) must be legal');
+    const afterHang = applyMove(hangBoard, hangMove!);
+    const hangAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: hangMove!,
+          notation: formatMoveNotation(hangMove!),
+          boardAfter: afterHang,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      hangBoard
+    );
+    assert.ok(hangAnalysis && hangAnalysis.plies.length === 1);
+    assert.notEqual(
+      hangAnalysis!.plies[0].classification,
+      'brilliant',
+      'Pointless hanging Kama with no tactical payoff must NOT be classified as brilliant (!!)'
+    );
+
+    // 15d. Genuine promotion-clearance sacrifice:
+    // Dark Gunner (0,3) guards b7 (0,1) stopping White Scout (1,1) from promoting safely.
+    // White Kama (4,5) -> (2,3) offers itself to deflect the Dark Gunner off the 7th rank so (1,1)->(0,1)=Sq is unguarded!
+    const promoSacBoard = Array.from({ length: 7 }, () => Array(7).fill(null)) as (
+      | { id: string; type: 'kale' | 'kama' | 'topcu' | 'oncu'; side: 'light' | 'dark' }
+      | null
+    )[][];
+    promoSacBoard[0][6] = { id: 'ps-dk', type: 'kale', side: 'dark' };
+    promoSacBoard[0][3] = { id: 'ps-dt', type: 'topcu', side: 'dark' };
+    promoSacBoard[1][1] = { id: 'ps-lo', type: 'oncu', side: 'light' };
+    promoSacBoard[4][5] = { id: 'ps-lk', type: 'kama', side: 'light' };
+    promoSacBoard[6][0] = { id: 'ps-lka', type: 'kale', side: 'light' };
+    const promoSacMove = getMovesForPiece(promoSacBoard, { row: 4, col: 5 }, true).find(
+      (m) => m.to.row === 2 && m.to.col === 3
+    );
+    assert.ok(promoSacMove, 'Promotion decoy move (4,5 -> 2,3) must be legal');
+    const afterPromoSac = applyMove(promoSacBoard, promoSacMove!);
+    const promoSacAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: promoSacMove!,
+          notation: formatMoveNotation(promoSacMove!),
+          boardAfter: afterPromoSac,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      promoSacBoard
+    );
+    assert.ok(promoSacAnalysis && promoSacAnalysis.plies.length === 1);
+    assert.equal(
+      promoSacAnalysis!.plies[0].classification,
+      'brilliant',
+      `Expected sound promotion sacrifice to be brilliant (!!), got ${promoSacAnalysis!.plies[0].classification}: ${promoSacAnalysis!.plies[0].tacticalNote}`
+    );
+
+    // 15e. Capturable fork (Dark Scout at (1,3) can safely take the forking Kama at (2,4)) must NOT be brilliant (!!)
+    const capForkBoard = Array.from({ length: 7 }, () => Array(7).fill(null)) as (
+      | { id: string; type: 'kale' | 'kama' | 'topcu' | 'oncu'; side: 'light' | 'dark' }
+      | null
+    )[][];
+    capForkBoard[0][2] = { id: 'cf-dk', type: 'kale', side: 'dark' };
+    capForkBoard[0][6] = { id: 'cf-dt', type: 'topcu', side: 'dark' };
+    capForkBoard[1][3] = { id: 'cf-do', type: 'oncu', side: 'dark' }; // safely captures (2,4)!
+    capForkBoard[4][2] = { id: 'cf-lk', type: 'kama', side: 'light' };
+    capForkBoard[6][0] = { id: 'cf-lka', type: 'kale', side: 'light' };
+    const capForkMove = getMovesForPiece(capForkBoard, { row: 4, col: 2 }, true).find(
+      (m) => m.to.row === 2 && m.to.col === 4
+    );
+    assert.ok(capForkMove, 'Capturable fork move (4,2 -> 2,4) must be legal');
+    const afterCapFork = applyMove(capForkBoard, capForkMove!);
+    const capForkAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: capForkMove!,
+          notation: formatMoveNotation(capForkMove!),
+          boardAfter: afterCapFork,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      capForkBoard
+    );
+    assert.ok(capForkAnalysis && capForkAnalysis.plies.length === 1);
+    assert.notEqual(
+      capForkAnalysis!.plies[0].classification,
+      'brilliant',
+      `Capturable fork where opponent safely takes the forker must NOT be brilliant (!!), got ${capForkAnalysis!.plies[0].tacticalNote}`
+    );
+
+    // 15f. Trivial fork (Gunner + Scout; second target < 200 cp) must NOT be brilliant (!!)
+    const trivialForkBoard = Array.from({ length: 7 }, () => Array(7).fill(null)) as (
+      | { id: string; type: 'kale' | 'kama' | 'topcu' | 'oncu'; side: 'light' | 'dark' }
+      | null
+    )[][];
+    trivialForkBoard[0][0] = { id: 'tf-dk', type: 'kale', side: 'dark' };
+    trivialForkBoard[0][6] = { id: 'tf-dt', type: 'topcu', side: 'dark' }; // 400 cp
+    trivialForkBoard[4][6] = { id: 'tf-do', type: 'oncu', side: 'dark' }; // 100 cp (< 200!)
+    trivialForkBoard[4][2] = { id: 'tf-lk', type: 'kama', side: 'light' };
+    trivialForkBoard[6][0] = { id: 'tf-lka', type: 'kale', side: 'light' };
+    const trivialForkMove = getMovesForPiece(trivialForkBoard, { row: 4, col: 2 }, true).find(
+      (m) => m.to.row === 2 && m.to.col === 4
+    );
+    assert.ok(trivialForkMove, 'Trivial fork move (4,2 -> 2,4) must be legal');
+    const afterTrivialFork = applyMove(trivialForkBoard, trivialForkMove!);
+    const trivialForkAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: trivialForkMove!,
+          notation: formatMoveNotation(trivialForkMove!),
+          boardAfter: afterTrivialFork,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      trivialForkBoard
+    );
+    assert.ok(trivialForkAnalysis && trivialForkAnalysis.plies.length === 1);
+    assert.notEqual(
+      trivialForkAnalysis!.plies[0].classification,
+      'brilliant',
+      `Trivial Gunner+Scout fork must NOT be brilliant (!!), got ${trivialForkAnalysis!.plies[0].tacticalNote}`
+    );
+
+    // 15g. Capturable-but-game-losing fork:
+    // Light Kama (4,2 -> 2,4) forks Dark Castle (0,2) and undefended Dark Gunner (0,6) while opening the c-file pin.
+    // Dark Sqoot (2,2, range 3) CAN capture (2,4) horizontally, and CANNOT reach Light Guardian (6,2, distance 4).
+    // Taking (2,4) immediately exposes Dark Castle (0,2) to Light Guardian (6,2, unlimited range)!
+    const pinnedForkBoard = Array.from({ length: 7 }, () => Array(7).fill(null)) as (
+      | { id: string; type: 'kale' | 'kama' | 'topcu' | 'oncu' | 'sqoot' | 'guardian'; side: 'light' | 'dark' }
+      | null
+    )[][];
+    pinnedForkBoard[0][2] = { id: 'pf-dk', type: 'kale', side: 'dark' };
+    pinnedForkBoard[0][6] = { id: 'pf-dt', type: 'topcu', side: 'dark' }; // 400 cp, undefended
+    pinnedForkBoard[2][2] = { id: 'pf-dsq', type: 'sqoot', side: 'dark' }; // pinned on c-file; range 3 reaches (2,4), not (6,2)
+    pinnedForkBoard[4][2] = { id: 'pf-lk', type: 'kama', side: 'light' };
+    pinnedForkBoard[6][2] = { id: 'pf-lgu', type: 'guardian', side: 'light' }; // unlimited range pins (2,2) against Castle (0,2)
+    pinnedForkBoard[6][0] = { id: 'pf-lka', type: 'kale', side: 'light' };
+    const pinnedForkMove = getMovesForPiece(pinnedForkBoard, { row: 4, col: 2 }, true).find(
+      (m) => m.to.row === 2 && m.to.col === 4
+    );
+    assert.ok(pinnedForkMove, 'Pinned-defender fork move (4,2 -> 2,4) must be legal');
+    const afterPinnedFork = applyMove(pinnedForkBoard, pinnedForkMove!);
+    const pinnedForkAnalysis = await analyzeGameAsync(
+      [
+        {
+          move: pinnedForkMove!,
+          notation: formatMoveNotation(pinnedForkMove!),
+          boardAfter: afterPinnedFork,
+          capturedByLight: [],
+          capturedByDark: [],
+        },
+      ],
+      [],
+      undefined,
+      undefined,
+      pinnedForkBoard
+    );
+    assert.ok(pinnedForkAnalysis && pinnedForkAnalysis.plies.length === 1);
+    assert.equal(
+      pinnedForkAnalysis!.plies[0].classification,
+      'brilliant',
+      `Expected fork where taking the forker loses the Castle to be brilliant (!!), got ${pinnedForkAnalysis!.plies[0].classification}: ${pinnedForkAnalysis!.plies[0].tacticalNote}`
+    );
+    assert.ok(
+      pinnedForkAnalysis!.plies[0].tacticalNoteTr?.includes('Kalesi anında düşer'),
+      `Expected TR note to mention Castle falls immediately, got: ${pinnedForkAnalysis!.plies[0].tacticalNoteTr}`
+    );
+  }
+
+  // 16. Verify friendships security rules & blueprint sync
+  {
+    assert.ok(rulesText.includes('function isValidFriendship('), 'firestore.rules must define isValidFriendship');
+    assert.ok(rulesText.includes('match /friendships/{pairId}'), 'firestore.rules must match /friendships/{pairId}');
+    assert.ok(rulesText.includes('data.userA < data.userB'), 'friendships must enforce sorted userA < userB');
+    assert.ok(rulesText.includes("pairId == incoming().userA + '__' + incoming().userB"), 'friendships must enforce deterministic pairId');
+    assert.ok(rulesText.includes("existing().status == 'pending'") && rulesText.includes("incoming().status == 'accepted'"), 'friendships update must only transition pending -> accepted');
+    assert.ok(rulesText.includes('hasPlayerProof(existing().userB)') && rulesText.includes('hasPlayerProof(existing().userA)'), 'friendships update must require recipient proof');
+    const friendshipsBlock = rulesText.slice(rulesText.indexOf('match /friendships/{pairId}'));
+    const listClause = friendshipsBlock.slice(
+      friendshipsBlock.indexOf('allow list:'),
+      friendshipsBlock.indexOf('allow create:')
+    );
+    assert.ok(listClause.includes('request.query.limit <= 50'), 'friendships list must enforce limit <= 50');
+    assert.ok(
+      !listClause.includes('resource.data.users.size()'),
+      'friendships list must not require unprovable resource.data.users.size() on array-contains queries'
+    );
+
+    const blueprint = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
+    ) as { entities: Record<string, unknown>; firestore: Record<string, unknown> };
+    assert.ok(blueprint.entities.Friendship, 'Blueprint must define Friendship entity');
+    assert.ok(blueprint.firestore['/friendships/{pairId}'], 'Blueprint must map /friendships/{pairId}');
+  }
 }
 
-console.log('All firestore.rules, tactical puzzle, Gunner sweep, branched openings, match analysis, ranked Elo, and Dirty Dozen checks passed.');
+console.log('All firestore.rules, 40 tactical puzzles, brilliant (!!) fork/deflection, friendships rules, and Dirty Dozen checks passed.');

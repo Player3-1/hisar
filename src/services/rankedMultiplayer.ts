@@ -20,6 +20,7 @@ import {
   getMovesForPiece,
 } from '../engine/rules';
 import { OperationType, db, handleFirestoreError } from '../firebase';
+import { withPlayerProofLock } from './proofQueue';
 import {
   BotId,
   CompactMove,
@@ -29,6 +30,10 @@ import {
   RankedOpponent,
   Side,
 } from '../types/game';
+
+export type SubmitMoveResult =
+  | { ok: true; status: 'applied' }
+  | { ok: false; reason: 'stale' | 'illegal' | 'ended' | 'not_turn' | 'missing' };
 
 export const MATCH_CLOCK_MS = 5 * 60 * 1000;
 export const AFK_TIMEOUT_MS = 5 * 60 * 1000;
@@ -270,6 +275,26 @@ export function subscribeLobbyStats(
   };
 }
 
+export function subscribeActiveRankedRooms(
+  onRooms: (rooms: RankedRoomDoc[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const rQuery = query(collection(db, 'rankedRooms'), where('status', '==', 'active'), limit(30));
+  return onSnapshot(
+    rQuery,
+    (snap) => {
+      const rooms = snap.docs
+        .map((d) => mapRoomDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.moves.length - a.moves.length || b.turnStartedAtMs - a.turnStartedAtMs);
+      onRooms(rooms);
+    },
+    (err) => {
+      console.error('active rankedRooms listener error:', err);
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  );
+}
+
 export async function findActiveRoomForPlayer(usernameKey: string): Promise<string | null> {
   try {
     const snap = await getDocs(
@@ -344,62 +369,66 @@ export async function startRankedBotMatch(session: PlayerSession): Promise<strin
   const roomRef = doc(db, 'rankedRooms', roomId);
 
   try {
-    return await runTransaction(db, async (tx) => {
-      const ownQueueSnap = await tx.get(selfQueueRef);
-      if (ownQueueSnap.exists()) {
-        const existingRoomId = String((ownQueueSnap.data() as Record<string, unknown>).activeRoomId || '');
-        if (existingRoomId) {
-          const existingRoomSnap = await tx.get(doc(db, 'rankedRooms', existingRoomId));
-          if (
-            existingRoomSnap.exists() &&
-            (existingRoomSnap.data() as Record<string, unknown>).status === 'active'
-          ) {
-            return existingRoomId;
+    return await withPlayerProofLock(selfKey, () =>
+      runTransaction(db, async (tx) => {
+        const ownQueueSnap = await tx.get(selfQueueRef);
+        if (ownQueueSnap.exists()) {
+          const existingRoomId = String(
+            (ownQueueSnap.data() as Record<string, unknown>).activeRoomId || ''
+          );
+          if (existingRoomId) {
+            const existingRoomSnap = await tx.get(doc(db, 'rankedRooms', existingRoomId));
+            if (
+              existingRoomSnap.exists() &&
+              (existingRoomSnap.data() as Record<string, unknown>).status === 'active'
+            ) {
+              return existingRoomId;
+            }
           }
         }
-      }
 
-      tx.set(proofRef, {
-        passHash: session.passHash,
-        updatedAt: serverTimestamp(),
-      });
-      tx.set(
-        roomRef,
-        buildInitialRoomPayload(
-          humanSide === 'light'
-            ? {
-                lightKey: selfKey,
-                lightName: selfName,
-                lightElo: selfElo,
-                lightIsBot: false,
-                lightAvatarId: 'human-1',
-                darkKey: botKey,
-                darkName: botOpp.name,
-                darkElo: botOpp.elo,
-                darkIsBot: true,
-                darkAvatarId: botOpp.avatarId,
-                now,
-              }
-            : {
-                lightKey: botKey,
-                lightName: botOpp.name,
-                lightElo: botOpp.elo,
-                lightIsBot: true,
-                lightAvatarId: botOpp.avatarId,
-                darkKey: selfKey,
-                darkName: selfName,
-                darkElo: selfElo,
-                darkIsBot: false,
-                darkAvatarId: 'human-2',
-                now,
-              }
-        )
-      );
-      if (ownQueueSnap.exists()) {
-        tx.delete(selfQueueRef);
-      }
-      return roomId;
-    });
+        tx.set(proofRef, {
+          passHash: session.passHash,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(
+          roomRef,
+          buildInitialRoomPayload(
+            humanSide === 'light'
+              ? {
+                  lightKey: selfKey,
+                  lightName: selfName,
+                  lightElo: selfElo,
+                  lightIsBot: false,
+                  lightAvatarId: 'human-1',
+                  darkKey: botKey,
+                  darkName: botOpp.name,
+                  darkElo: botOpp.elo,
+                  darkIsBot: true,
+                  darkAvatarId: botOpp.avatarId,
+                  now,
+                }
+              : {
+                  lightKey: botKey,
+                  lightName: botOpp.name,
+                  lightElo: botOpp.elo,
+                  lightIsBot: true,
+                  lightAvatarId: botOpp.avatarId,
+                  darkKey: selfKey,
+                  darkName: selfName,
+                  darkElo: selfElo,
+                  darkIsBot: false,
+                  darkAvatarId: 'human-2',
+                  now,
+                }
+          )
+        );
+        if (ownQueueSnap.exists()) {
+          tx.delete(selfQueueRef);
+        }
+        return roomId;
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `rankedRooms/${roomId}`);
   }
@@ -453,69 +482,74 @@ export async function joinRankedQueueAndTryMatch(
     const roomRef = doc(db, 'rankedRooms', roomId);
 
     try {
-      const matched = await runTransaction(db, async (tx) => {
-        const oppSnap = await tx.get(oppQueueRef);
-        if (!oppSnap.exists()) return null;
-        const freshOpp = mapQueueDoc(oppSnap.id, oppSnap.data() as Record<string, unknown>);
-        if (freshOpp.activeRoomId !== '' || Date.now() - freshOpp.heartbeatAtMs >= QUEUE_STALE_MS) {
-          return null;
-        }
+      const matched = await withPlayerProofLock(selfKey, () =>
+        runTransaction(db, async (tx) => {
+          const oppSnap = await tx.get(oppQueueRef);
+          if (!oppSnap.exists()) return null;
+          const freshOpp = mapQueueDoc(oppSnap.id, oppSnap.data() as Record<string, unknown>);
+          if (
+            freshOpp.activeRoomId !== '' ||
+            Date.now() - freshOpp.heartbeatAtMs >= QUEUE_STALE_MS
+          ) {
+            return null;
+          }
 
-        const selfIsLight = Math.random() < 0.5;
-        const pairNow = Date.now();
+          const selfIsLight = Math.random() < 0.5;
+          const pairNow = Date.now();
 
-        tx.set(proofRef, {
-          passHash: session.passHash,
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(
-          roomRef,
-          buildInitialRoomPayload(
-            selfIsLight
-              ? {
-                  lightKey: selfKey,
-                  lightName: selfName,
-                  lightElo: selfElo,
-                  lightIsBot: false,
-                  lightAvatarId: 'human-1',
-                  darkKey: freshOpp.usernameKey,
-                  darkName: freshOpp.username,
-                  darkElo: freshOpp.elo,
-                  darkIsBot: false,
-                  darkAvatarId: 'human-2',
-                  now: pairNow,
-                }
-              : {
-                  lightKey: freshOpp.usernameKey,
-                  lightName: freshOpp.username,
-                  lightElo: freshOpp.elo,
-                  lightIsBot: false,
-                  lightAvatarId: 'human-1',
-                  darkKey: selfKey,
-                  darkName: selfName,
-                  darkElo: selfElo,
-                  darkIsBot: false,
-                  darkAvatarId: 'human-2',
-                  now: pairNow,
-                }
-          )
-        );
-        tx.update(oppQueueRef, {
-          activeRoomId: roomId,
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(selfQueueRef, {
-          usernameKey: selfKey,
-          username: selfName,
-          elo: selfElo,
-          allowBots: opts.allowBots,
-          joinedAtMs: pairNow,
-          heartbeatAtMs: pairNow,
-          activeRoomId: roomId,
-          updatedAt: serverTimestamp(),
-        });
-        return roomId;
-      });
+          tx.set(proofRef, {
+            passHash: session.passHash,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(
+            roomRef,
+            buildInitialRoomPayload(
+              selfIsLight
+                ? {
+                    lightKey: selfKey,
+                    lightName: selfName,
+                    lightElo: selfElo,
+                    lightIsBot: false,
+                    lightAvatarId: 'human-1',
+                    darkKey: freshOpp.usernameKey,
+                    darkName: freshOpp.username,
+                    darkElo: freshOpp.elo,
+                    darkIsBot: false,
+                    darkAvatarId: 'human-2',
+                    now: pairNow,
+                  }
+                : {
+                    lightKey: freshOpp.usernameKey,
+                    lightName: freshOpp.username,
+                    lightElo: freshOpp.elo,
+                    lightIsBot: false,
+                    lightAvatarId: 'human-1',
+                    darkKey: selfKey,
+                    darkName: selfName,
+                    darkElo: selfElo,
+                    darkIsBot: false,
+                    darkAvatarId: 'human-2',
+                    now: pairNow,
+                  }
+            )
+          );
+          tx.update(oppQueueRef, {
+            activeRoomId: roomId,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(selfQueueRef, {
+            usernameKey: selfKey,
+            username: selfName,
+            elo: selfElo,
+            allowBots: opts.allowBots,
+            joinedAtMs: pairNow,
+            heartbeatAtMs: pairNow,
+            activeRoomId: roomId,
+            updatedAt: serverTimestamp(),
+          });
+          return roomId;
+        })
+      );
 
       if (matched) {
         return { type: 'matched', roomId: matched };
@@ -527,24 +561,25 @@ export async function joinRankedQueueAndTryMatch(
 
   // No opponent ready yet — insert/reset self into the shared Firestore queue
   const queueNow = Date.now();
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'playerProofs', selfKey), {
-    passHash: session.passHash,
-    updatedAt: serverTimestamp(),
-  });
-  batch.set(doc(db, 'rankedQueue', selfKey), {
-    usernameKey: selfKey,
-    username: selfName,
-    elo: selfElo,
-    allowBots: opts.allowBots,
-    joinedAtMs: queueNow,
-    heartbeatAtMs: queueNow,
-    activeRoomId: '',
-    updatedAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    await withPlayerProofLock(selfKey, () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'playerProofs', selfKey), {
+        passHash: session.passHash,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'rankedQueue', selfKey), {
+        usernameKey: selfKey,
+        username: selfName,
+        elo: selfElo,
+        allowBots: opts.allowBots,
+        joinedAtMs: queueNow,
+        heartbeatAtMs: queueNow,
+        activeRoomId: '',
+        updatedAt: serverTimestamp(),
+      });
+      return batch.commit();
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `rankedQueue/${selfKey}`);
   }
@@ -560,20 +595,22 @@ export async function heartbeatRankedQueue(session: PlayerSession): Promise<void
   const proofRef = doc(db, 'playerProofs', selfKey);
   const queueRef = doc(db, 'rankedQueue', selfKey);
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(queueRef);
-      if (!snap.exists()) return;
-      const data = snap.data() as Record<string, unknown>;
-      if (typeof data.activeRoomId === 'string' && data.activeRoomId !== '') return;
-      tx.set(proofRef, {
-        passHash: session.passHash,
-        updatedAt: serverTimestamp(),
-      });
-      tx.update(queueRef, {
-        heartbeatAtMs: Date.now(),
-        updatedAt: serverTimestamp(),
-      });
-    });
+    await withPlayerProofLock(selfKey, () =>
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(queueRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as Record<string, unknown>;
+        if (typeof data.activeRoomId === 'string' && data.activeRoomId !== '') return;
+        tx.set(proofRef, {
+          passHash: session.passHash,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(queueRef, {
+          heartbeatAtMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
   } catch {
     // Non-fatal heartbeat failure
   }
@@ -581,14 +618,16 @@ export async function heartbeatRankedQueue(session: PlayerSession): Promise<void
 
 export async function leaveRankedQueue(session: PlayerSession): Promise<void> {
   const selfKey = session.profile.usernameKey;
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'playerProofs', selfKey), {
-    passHash: session.passHash,
-    updatedAt: serverTimestamp(),
-  });
-  batch.delete(doc(db, 'rankedQueue', selfKey));
   try {
-    await batch.commit();
+    await withPlayerProofLock(selfKey, () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'playerProofs', selfKey), {
+        passHash: session.passHash,
+        updatedAt: serverTimestamp(),
+      });
+      batch.delete(doc(db, 'rankedQueue', selfKey));
+      return batch.commit();
+    });
   } catch {
     // Non-fatal if doc already deleted
   }
@@ -636,112 +675,127 @@ export async function submitRankedMove(
   roomId: string,
   move: Move,
   expectedMoveCount: number,
-  isBotTurn = false
-): Promise<void> {
+  isBotTurn = false,
+  observedElapsedMs?: number
+): Promise<SubmitMoveResult> {
   const selfKey = session.profile.usernameKey;
   const proofRef = doc(db, 'playerProofs', selfKey);
   const roomRef = doc(db, 'rankedRooms', roomId);
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(roomRef);
-      if (!snap.exists()) return;
-      const room = mapRoomDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (room.status !== 'active') return;
-      if (room.moves.length !== expectedMoveCount) return;
+    return await withPlayerProofLock(selfKey, () =>
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return { ok: false, reason: 'missing' as const };
+        const room = mapRoomDoc(snap.id, snap.data() as Record<string, unknown>);
+        if (room.status !== 'active') return { ok: false, reason: 'ended' as const };
+        if (room.moves.length !== expectedMoveCount) return { ok: false, reason: 'stale' as const };
 
-      const mySide = getPlayerSideInRoom(room, selfKey);
-      if (!mySide) return;
+        const mySide = getPlayerSideInRoom(room, selfKey);
+        if (!mySide) return { ok: false, reason: 'not_turn' as const };
 
-      const moverSide = room.turn;
-      if (isBotTurn) {
-        const moverIsBot = moverSide === 'light' ? room.lightIsBot : room.darkIsBot;
-        if (!moverIsBot) return;
-      } else if (moverSide !== mySide) {
-        return;
-      }
+        const moverSide = room.turn;
+        if (isBotTurn) {
+          const moverIsBot = moverSide === 'light' ? room.lightIsBot : room.darkIsBot;
+          if (!moverIsBot) return { ok: false, reason: 'not_turn' as const };
+        } else if (moverSide !== mySide) {
+          return { ok: false, reason: 'not_turn' as const };
+        }
 
-      const history = reconstructMatchHistory(room.moves);
-      const board = history.length > 0 ? history[history.length - 1].boardAfter : createInitialBoard();
-      const legalMoves = getMovesForPiece(board, move.from, true, history);
-      const legalMove = legalMoves.find(
-        (m) =>
-          m.to.row === move.to.row &&
-          m.to.col === move.to.col &&
-          (!m.promotion || m.promotion === move.promotion)
-      );
-      if (!legalMove) return;
+        const history = reconstructMatchHistory(room.moves);
+        const board = history.length > 0 ? history[history.length - 1].boardAfter : createInitialBoard();
+        const legalMoves = getMovesForPiece(board, move.from, true, history);
+        const legalMove = legalMoves.find(
+          (m) =>
+            m.to.row === move.to.row &&
+            m.to.col === move.to.col &&
+            (!m.promotion || m.promotion === move.promotion)
+        );
+        if (!legalMove) return { ok: false, reason: 'illegal' as const };
 
-      const now = Date.now();
-      const elapsed = Math.max(0, now - room.turnStartedAtMs);
-      const nextLightTimeMs =
-        moverSide === 'light' ? Math.max(0, room.lightTimeMs - elapsed) : room.lightTimeMs;
-      const nextDarkTimeMs =
-        moverSide === 'dark' ? Math.max(0, room.darkTimeMs - elapsed) : room.darkTimeMs;
+        const now = Date.now();
+        const rawElapsed =
+          typeof observedElapsedMs === 'number' && Number.isFinite(observedElapsedMs)
+            ? observedElapsedMs
+            : now - room.turnStartedAtMs;
+        const elapsed = clampInt(rawElapsed, 0, MATCH_CLOCK_MS);
+        const nextLightTimeMs =
+          moverSide === 'light' ? Math.max(0, room.lightTimeMs - elapsed) : room.lightTimeMs;
+        const nextDarkTimeMs =
+          moverSide === 'dark' ? Math.max(0, room.darkTimeMs - elapsed) : room.darkTimeMs;
 
-      const nextBoard = applyMove(board, legalMove);
-      const capturedPieces = getMoveCapturedPieces(legalMove);
-      const nextMoves = [...room.moves, sanitizeCompactMove(legalMove)].slice(0, 160);
-      const nextTurn: Side = moverSide === 'light' ? 'dark' : 'light';
-      const moverName = moverSide === 'light' ? room.lightName : room.darkName;
+        const nextBoard = applyMove(board, legalMove);
+        const capturedPieces = getMoveCapturedPieces(legalMove);
+        const nextMoves = [...room.moves, sanitizeCompactMove(legalMove)].slice(0, 160);
+        const nextTurn: Side = moverSide === 'light' ? 'dark' : 'light';
+        const moverName = moverSide === 'light' ? room.lightName : room.darkName;
 
-      const nextHistory = [
-        ...history,
-        {
-          move: legalMove,
-          notation: '',
-          boardAfter: nextBoard,
-          capturedByLight: [],
-          capturedByDark: [],
-        },
-      ];
+        const nextHistory = [
+          ...history,
+          {
+            move: legalMove,
+            notation: '',
+            boardAfter: nextBoard,
+            capturedByLight: [],
+            capturedByDark: [],
+          },
+        ];
 
-      let status: 'active' | 'ended' = 'active';
-      let winner: '' | Side | 'draw' = '';
-      let reason: '' | GameEndReason = '';
-      let message = '';
-      let lightDelta = 0;
-      let darkDelta = 0;
+        let status: 'active' | 'ended' = 'active';
+        let winner: '' | Side | 'draw' = '';
+        let reason: '' | GameEndReason = '';
+        let message = '';
+        let lightDelta = 0;
+        let darkDelta = 0;
 
-      if (capturedPieces.some((p) => p.type === 'kale')) {
-        status = 'ended';
-        winner = moverSide;
-        reason = 'kale_yendi';
-        message = `${moverName} captured the opponent's Castle!`.slice(0, 160);
-        const lightOutcome = moverSide === 'light' ? 'win' : 'loss';
-        const darkOutcome = moverSide === 'dark' ? 'win' : 'loss';
-        lightDelta = computeRankedEloDelta(room.lightElo, room.darkElo, lightOutcome);
-        darkDelta = computeRankedEloDelta(room.darkElo, room.lightElo, darkOutcome);
-      } else if (getAllLegalMoves(nextBoard, nextTurn, false, nextHistory).length === 0) {
-        status = 'ended';
-        winner = 'draw';
-        reason = 'berabere';
-        message = 'No legal moves remain. Match drawn.';
-        lightDelta = computeRankedEloDelta(room.lightElo, room.darkElo, 'draw');
-        darkDelta = computeRankedEloDelta(room.darkElo, room.lightElo, 'draw');
-      }
+        if (capturedPieces.some((p) => p.type === 'kale')) {
+          status = 'ended';
+          winner = moverSide;
+          reason = 'kale_yendi';
+          message = `${moverName} captured the opponent's Castle!`.slice(0, 160);
+          const lightOutcome = moverSide === 'light' ? 'win' : 'loss';
+          const darkOutcome = moverSide === 'dark' ? 'win' : 'loss';
+          lightDelta = computeRankedEloDelta(room.lightElo, room.darkElo, lightOutcome);
+          darkDelta = computeRankedEloDelta(room.darkElo, room.lightElo, darkOutcome);
+        } else if (getAllLegalMoves(nextBoard, nextTurn, false, nextHistory).length === 0) {
+          status = 'ended';
+          winner = 'draw';
+          reason = 'berabere';
+          message = 'No legal moves remain. Match drawn.';
+          lightDelta = computeRankedEloDelta(room.lightElo, room.darkElo, 'draw');
+          darkDelta = computeRankedEloDelta(room.darkElo, room.lightElo, 'draw');
+        } else if (nextMoves.length >= 160) {
+          status = 'ended';
+          winner = 'draw';
+          reason = 'berabere';
+          message = '160-move limit reached. Match drawn.';
+          lightDelta = computeRankedEloDelta(room.lightElo, room.darkElo, 'draw');
+          darkDelta = computeRankedEloDelta(room.darkElo, room.lightElo, 'draw');
+        }
 
-      tx.set(proofRef, {
-        passHash: session.passHash,
-        updatedAt: serverTimestamp(),
-      });
-      tx.update(roomRef, {
-        status,
-        turn: status === 'ended' ? moverSide : nextTurn,
-        moves: nextMoves,
-        lightTimeMs: clampInt(nextLightTimeMs, 0, MATCH_CLOCK_MS),
-        darkTimeMs: clampInt(nextDarkTimeMs, 0, MATCH_CLOCK_MS),
-        turnStartedAtMs: now,
-        afkDeadlineAtMs: now + AFK_TIMEOUT_MS,
-        winner,
-        reason,
-        message,
-        afkKey: '',
-        lightDelta,
-        darkDelta,
-        updatedAt: serverTimestamp(),
-      });
-    });
+        tx.set(proofRef, {
+          passHash: session.passHash,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(roomRef, {
+          status,
+          turn: status === 'ended' ? moverSide : nextTurn,
+          moves: nextMoves,
+          lightTimeMs: clampInt(nextLightTimeMs, 0, MATCH_CLOCK_MS),
+          darkTimeMs: clampInt(nextDarkTimeMs, 0, MATCH_CLOCK_MS),
+          turnStartedAtMs: now,
+          afkDeadlineAtMs: now + AFK_TIMEOUT_MS,
+          winner,
+          reason,
+          message,
+          afkKey: '',
+          lightDelta,
+          darkDelta,
+          updatedAt: serverTimestamp(),
+        });
+        return { ok: true, status: 'applied' as const };
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `rankedRooms/${roomId}`);
   }
@@ -753,43 +807,45 @@ export async function resignRankedRoom(session: PlayerSession, roomId: string): 
   const roomRef = doc(db, 'rankedRooms', roomId);
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(roomRef);
-      if (!snap.exists()) return;
-      const room = mapRoomDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (room.status !== 'active') return;
-      const loserSide = getPlayerSideInRoom(room, selfKey);
-      if (!loserSide) return;
+    await withPlayerProofLock(selfKey, () =>
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const room = mapRoomDoc(snap.id, snap.data() as Record<string, unknown>);
+        if (room.status !== 'active') return;
+        const loserSide = getPlayerSideInRoom(room, selfKey);
+        if (!loserSide) return;
 
-      const winnerSide: Side = loserSide === 'light' ? 'dark' : 'light';
-      const loserName = loserSide === 'light' ? room.lightName : room.darkName;
-      const winnerName = winnerSide === 'light' ? room.lightName : room.darkName;
-      const lightDelta = computeRankedEloDelta(
-        room.lightElo,
-        room.darkElo,
-        winnerSide === 'light' ? 'win' : 'loss'
-      );
-      const darkDelta = computeRankedEloDelta(
-        room.darkElo,
-        room.lightElo,
-        winnerSide === 'dark' ? 'win' : 'loss'
-      );
+        const winnerSide: Side = loserSide === 'light' ? 'dark' : 'light';
+        const loserName = loserSide === 'light' ? room.lightName : room.darkName;
+        const winnerName = winnerSide === 'light' ? room.lightName : room.darkName;
+        const lightDelta = computeRankedEloDelta(
+          room.lightElo,
+          room.darkElo,
+          winnerSide === 'light' ? 'win' : 'loss'
+        );
+        const darkDelta = computeRankedEloDelta(
+          room.darkElo,
+          room.lightElo,
+          winnerSide === 'dark' ? 'win' : 'loss'
+        );
 
-      tx.set(proofRef, {
-        passHash: session.passHash,
-        updatedAt: serverTimestamp(),
-      });
-      tx.update(roomRef, {
-        status: 'ended',
-        winner: winnerSide,
-        reason: 'pes_etti',
-        message: `${loserName} resigned. ${winnerName} wins!`.slice(0, 160),
-        afkKey: '',
-        lightDelta,
-        darkDelta,
-        updatedAt: serverTimestamp(),
-      });
-    });
+        tx.set(proofRef, {
+          passHash: session.passHash,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(roomRef, {
+          status: 'ended',
+          winner: winnerSide,
+          reason: 'pes_etti',
+          message: `${loserName} resigned. ${winnerName} wins!`.slice(0, 160),
+          afkKey: '',
+          lightDelta,
+          darkDelta,
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `rankedRooms/${roomId}`);
   }
@@ -797,65 +853,76 @@ export async function resignRankedRoom(session: PlayerSession, roomId: string): 
 
 export async function expireRankedRoomIfNeeded(
   session: PlayerSession,
-  roomId: string
+  roomId: string,
+  observedElapsedMs?: number,
+  expectedMoveCount?: number
 ): Promise<void> {
   const selfKey = session.profile.usernameKey;
   const proofRef = doc(db, 'playerProofs', selfKey);
   const roomRef = doc(db, 'rankedRooms', roomId);
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(roomRef);
-      if (!snap.exists()) return;
-      const room = mapRoomDoc(snap.id, snap.data() as Record<string, unknown>);
-      if (room.status !== 'active') return;
-      if (!getPlayerSideInRoom(room, selfKey)) return;
+    await withPlayerProofLock(selfKey, () =>
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const room = mapRoomDoc(snap.id, snap.data() as Record<string, unknown>);
+        if (room.status !== 'active') return;
+        if (!getPlayerSideInRoom(room, selfKey)) return;
+        if (typeof expectedMoveCount === 'number' && room.moves.length !== expectedMoveCount) {
+          return;
+        }
 
-      const now = Date.now();
-      const activeSide = room.turn;
-      const activeName = activeSide === 'light' ? room.lightName : room.darkName;
-      const winnerSide: Side = activeSide === 'light' ? 'dark' : 'light';
-      const winnerName = winnerSide === 'light' ? room.lightName : room.darkName;
+        const now = Date.now();
+        const activeSide = room.turn;
+        const activeName = activeSide === 'light' ? room.lightName : room.darkName;
+        const winnerSide: Side = activeSide === 'light' ? 'dark' : 'light';
+        const winnerName = winnerSide === 'light' ? room.lightName : room.darkName;
 
-      const baseMs = activeSide === 'light' ? room.lightTimeMs : room.darkTimeMs;
-      const remainingMs = baseMs - (now - room.turnStartedAtMs);
+        const baseMs = activeSide === 'light' ? room.lightTimeMs : room.darkTimeMs;
+        const elapsed =
+          typeof observedElapsedMs === 'number' && Number.isFinite(observedElapsedMs)
+            ? Math.max(0, observedElapsedMs)
+            : Math.max(0, now - room.turnStartedAtMs);
+        const remainingMs = baseMs - elapsed;
 
-      if (remainingMs > 0) {
-        return;
-      }
+        if (remainingMs > 0) {
+          return;
+        }
 
-      const reason: GameEndReason = 'sure_doldu';
-      const message = `${activeName}'s 5-minute clock ran out. ${winnerName} wins!`.slice(0, 160);
-      const afkKey = '';
+        const reason: GameEndReason = 'sure_doldu';
+        const message = `${activeName}'s 5-minute clock ran out. ${winnerName} wins!`.slice(0, 160);
+        const afkKey = '';
 
-      const lightDelta = computeRankedEloDelta(
-        room.lightElo,
-        room.darkElo,
-        winnerSide === 'light' ? 'win' : 'loss'
-      );
-      const darkDelta = computeRankedEloDelta(
-        room.darkElo,
-        room.lightElo,
-        winnerSide === 'dark' ? 'win' : 'loss'
-      );
+        const lightDelta = computeRankedEloDelta(
+          room.lightElo,
+          room.darkElo,
+          winnerSide === 'light' ? 'win' : 'loss'
+        );
+        const darkDelta = computeRankedEloDelta(
+          room.darkElo,
+          room.lightElo,
+          winnerSide === 'dark' ? 'win' : 'loss'
+        );
 
-      tx.set(proofRef, {
-        passHash: session.passHash,
-        updatedAt: serverTimestamp(),
-      });
-      tx.update(roomRef, {
-        status: 'ended',
-        lightTimeMs: activeSide === 'light' ? 0 : room.lightTimeMs,
-        darkTimeMs: activeSide === 'dark' ? 0 : room.darkTimeMs,
-        winner: winnerSide,
-        reason,
-        message,
-        afkKey,
-        lightDelta,
-        darkDelta,
-        updatedAt: serverTimestamp(),
-      });
-    });
+        tx.set(proofRef, {
+          passHash: session.passHash,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(roomRef, {
+          status: 'ended',
+          lightTimeMs: activeSide === 'light' ? 0 : room.lightTimeMs,
+          darkTimeMs: activeSide === 'dark' ? 0 : room.darkTimeMs,
+          winner: winnerSide,
+          reason,
+          message,
+          afkKey,
+          lightDelta,
+          darkDelta,
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
   } catch {
     // Contention or already ended
   }

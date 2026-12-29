@@ -50,7 +50,7 @@ export const RulesModal: React.FC<RulesModalProps> = ({ onClose }) => {
               <span className="font-semibold text-[#f1efe9]">3. Material &amp; Promotion:</span>{' '}
               Trade up using point values. A Scout reaching the back rank automatically becomes a
               Sqoot (7 pts, moves 3 steps in all 8 directions). A Guard becomes a Guardian (7 pts,
-              sweeps full rows and columns, capturing every enemy piece it passes over). A Hopper
+              slides unlimited squares in all 8 directions without jumping over pieces). A Hopper
               becomes a Frog (6 pts, steps 1 square in all 8 directions or leaps 2 squares
               diagonally over any piece).
             </p>

@@ -60,13 +60,26 @@ function getDiagramCells(type: PieceType): {
     dots.delete('3,6');
     captures.add('3,6');
   } else if (type === 'guardian') {
-    for (let i = 0; i < 7; i++) {
-      if (i !== 3) {
-        dots.add(`${i},3`);
-        dots.add(`3,${i}`);
+    const dirs = [
+      [-1, 0],
+      [1, 0],
+      [0, -1],
+      [0, 1],
+      [-1, -1],
+      [-1, 1],
+      [1, -1],
+      [1, 1],
+    ];
+    for (const [dr, dc] of dirs) {
+      for (let s = 1; s < 7; s++) {
+        const nr = 3 + dr * s;
+        const nc = 3 + dc * s;
+        if (nr >= 0 && nr < 7 && nc >= 0 && nc < 7) {
+          dots.add(`${nr},${nc}`);
+        }
       }
     }
-    ['1,3', '3,5'].forEach((k) => {
+    ['0,3', '3,6', '0,0'].forEach((k) => {
       dots.delete(k);
       captures.add(k);
     });

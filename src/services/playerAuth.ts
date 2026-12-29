@@ -11,6 +11,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
+import { withPlayerProofLock } from './proofQueue';
 import { PlayerProfile, PlayerSession } from '../types/game';
 
 export function normalizeUsernameKey(raw: string): string {
@@ -223,24 +224,25 @@ export async function recordRankedResult(
   const nextBanReason = (banOverride ? banOverride.banReason : profile.banReason).slice(0, 160);
   const playerPath = `players/${profile.usernameKey}`;
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'playerProofs', profile.usernameKey), {
-    passHash,
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'players', profile.usernameKey), {
-    elo: nextElo,
-    wins: nextWins,
-    losses: nextLosses,
-    draws: nextDraws,
-    solvedPuzzles: profile.solvedPuzzles.slice(0, 100),
-    banned: nextBanned,
-    banReason: nextBanReason,
-    updatedAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    await withPlayerProofLock(profile.usernameKey, () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'playerProofs', profile.usernameKey), {
+        passHash,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'players', profile.usernameKey), {
+        elo: nextElo,
+        wins: nextWins,
+        losses: nextLosses,
+        draws: nextDraws,
+        solvedPuzzles: profile.solvedPuzzles.slice(0, 100),
+        banned: nextBanned,
+        banReason: nextBanReason,
+        updatedAt: serverTimestamp(),
+      });
+      return batch.commit();
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, playerPath);
   }
@@ -268,24 +270,25 @@ export async function recordAfkBan(
   const cleanReason = reason.trim().slice(0, 160) || 'Banned for 5 minutes of AFK inactivity.';
   const playerPath = `players/${profile.usernameKey}`;
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'playerProofs', profile.usernameKey), {
-    passHash,
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'players', profile.usernameKey), {
-    elo: profile.elo,
-    wins: profile.wins,
-    losses: profile.losses,
-    draws: profile.draws,
-    solvedPuzzles: profile.solvedPuzzles.slice(0, 100),
-    banned: true,
-    banReason: cleanReason,
-    updatedAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    await withPlayerProofLock(profile.usernameKey, () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'playerProofs', profile.usernameKey), {
+        passHash,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'players', profile.usernameKey), {
+        elo: profile.elo,
+        wins: profile.wins,
+        losses: profile.losses,
+        draws: profile.draws,
+        solvedPuzzles: profile.solvedPuzzles.slice(0, 100),
+        banned: true,
+        banReason: cleanReason,
+        updatedAt: serverTimestamp(),
+      });
+      return batch.commit();
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, playerPath);
   }
@@ -313,24 +316,25 @@ export async function recordSolvedPuzzle(
   const nextSolved = [...profile.solvedPuzzles, puzzleId].slice(0, 100);
   const playerPath = `players/${profile.usernameKey}`;
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'playerProofs', profile.usernameKey), {
-    passHash,
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'players', profile.usernameKey), {
-    elo: profile.elo,
-    wins: profile.wins,
-    losses: profile.losses,
-    draws: profile.draws,
-    solvedPuzzles: nextSolved,
-    banned: profile.banned,
-    banReason: profile.banReason.slice(0, 160),
-    updatedAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    await withPlayerProofLock(profile.usernameKey, () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'playerProofs', profile.usernameKey), {
+        passHash,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'players', profile.usernameKey), {
+        elo: profile.elo,
+        wins: profile.wins,
+        losses: profile.losses,
+        draws: profile.draws,
+        solvedPuzzles: nextSolved,
+        banned: profile.banned,
+        banReason: profile.banReason.slice(0, 160),
+        updatedAt: serverTimestamp(),
+      });
+      return batch.commit();
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, playerPath);
   }
@@ -349,24 +353,25 @@ export async function resetOwnPlayerElo(session: PlayerSession): Promise<PlayerS
   const { profile, passHash } = session;
   const playerPath = `players/${profile.usernameKey}`;
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'playerProofs', profile.usernameKey), {
-    passHash,
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'players', profile.usernameKey), {
-    elo: 0,
-    wins: 0,
-    losses: 0,
-    draws: 0,
-    solvedPuzzles: profile.solvedPuzzles.slice(0, 100),
-    banned: profile.banned,
-    banReason: profile.banReason.slice(0, 160),
-    updatedAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    await withPlayerProofLock(profile.usernameKey, () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'playerProofs', profile.usernameKey), {
+        passHash,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'players', profile.usernameKey), {
+        elo: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        solvedPuzzles: profile.solvedPuzzles.slice(0, 100),
+        banned: profile.banned,
+        banReason: profile.banReason.slice(0, 160),
+        updatedAt: serverTimestamp(),
+      });
+      return batch.commit();
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, playerPath);
   }

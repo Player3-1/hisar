@@ -237,6 +237,31 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidFriendship(data) {
+      return data.keys().hasAll([
+          'userA', 'userB', 'users', 'requesterKey', 'status',
+          'userAName', 'userBName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userA', 'userB', 'users', 'requesterKey', 'status',
+          'userAName', 'userBName', 'createdAt', 'updatedAt'
+        ])
+        && isValidUsernameKey(data.userA)
+        && isValidUsernameKey(data.userB)
+        && data.userA < data.userB
+        && data.users is list
+        && data.users.size() == 2
+        && data.users[0] == data.userA
+        && data.users[1] == data.userB
+        && isValidUsernameKey(data.requesterKey)
+        && (data.requesterKey == data.userA || data.requesterKey == data.userB)
+        && data.status is string && data.status in ['pending', 'accepted']
+        && data.userAName is string && data.userAName.size() >= 3 && data.userAName.size() <= 24
+        && data.userBName is string && data.userBName.size() >= 3 && data.userBName.size() <= 24
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection: /openings/{openingId} ---
     match /openings/{openingId} {
       allow get: if isValidId(openingId);
@@ -473,6 +498,46 @@ service cloud.firestore {
         );
 
       allow delete: if false;
+    }
+
+    // --- Collection: /friendships/{pairId} ---
+    match /friendships/{pairId} {
+      allow get: if isValidId(pairId);
+      allow list: if 'limit' in request.query
+        && request.query.limit is int
+        && request.query.limit >= 1
+        && request.query.limit <= 50;
+
+      allow create: if isValidId(pairId)
+        && isValidFriendship(incoming())
+        && pairId == incoming().userA + '__' + incoming().userB
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/players/$(incoming().userA))
+        && exists(/databases/$(database)/documents/players/$(incoming().userB))
+        && hasPlayerProof(incoming().requesterKey);
+
+      allow update: if isValidId(pairId)
+        && isValidFriendship(incoming())
+        && existing().status == 'pending'
+        && incoming().status == 'accepted'
+        && incoming().userA == existing().userA
+        && incoming().userB == existing().userB
+        && incoming().users == existing().users
+        && incoming().requesterKey == existing().requesterKey
+        && incoming().userAName == existing().userAName
+        && incoming().userBName == existing().userBName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && (
+          (existing().requesterKey == existing().userA && hasPlayerProof(existing().userB))
+          || (existing().requesterKey == existing().userB && hasPlayerProof(existing().userA))
+        );
+
+      allow delete: if isValidId(pairId)
+        && (hasPlayerProof(existing().userA) || hasPlayerProof(existing().userB));
     }
   }
 }

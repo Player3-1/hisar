@@ -449,6 +449,77 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Bidirectional friend request or accepted friendship between two registered players keyed by sorted username keys (userA__userB).",
+      "type": "object",
+      "properties": {
+        "userA": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Lexicographically smaller normalized usernameKey."
+        },
+        "userB": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Lexicographically larger normalized usernameKey."
+        },
+        "users": {
+          "type": "array",
+          "description": "Two-element list [userA, userB] used for array-contains queries."
+        },
+        "requesterKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$",
+          "description": "Normalized usernameKey of the player who initiated the request."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted"],
+          "maxLength": 16,
+          "description": "Request status."
+        },
+        "userAName": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "description": "Display username of userA."
+        },
+        "userBName": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "description": "Display username of userB."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the request was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the request was last updated."
+        }
+      },
+      "required": [
+        "userA",
+        "userB",
+        "users",
+        "requesterKey",
+        "status",
+        "userAName",
+        "userBName",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -499,6 +570,12 @@
         "$ref": "#/entities/RankedRoom"
       },
       "description": "Live ranked multiplayer match rooms synchronized via Firestore snapshots and transactions."
+    },
+    "/friendships/{pairId}": {
+      "schema": {
+        "$ref": "#/entities/Friendship"
+      },
+      "description": "Bidirectional friend requests and accepted friendships keyed by sorted username keys (userA__userB)."
     }
   }
 }

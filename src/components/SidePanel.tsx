@@ -16,7 +16,11 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { BOT_PROFILES } from '../engine/bot';
-import { TACTICAL_PUZZLES } from '../engine/puzzles';
+import {
+  PUZZLE_DIFFICULTY_META,
+  TACTICAL_PUZZLES,
+  getPuzzleDifficulty,
+} from '../engine/puzzles';
 import { BOARD_THEMES } from '../engine/rules';
 import { fetchLeaderboard } from '../services/playerAuth';
 import {
@@ -27,6 +31,7 @@ import {
   MoveRecord,
   PlayerProfile,
   PlayerSession,
+  PuzzleDifficulty,
   RankedOpponent,
   Side,
   TimeControlSeconds,
@@ -117,6 +122,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
 
   const [leaderboard, setLeaderboard] = useState<PlayerProfile[]>([]);
   const [loadingLeaderboard, setLoadingLeaderboard] = useState<boolean>(false);
+  const [puzzleFilter, setPuzzleFilter] = useState<'all' | PuzzleDifficulty>('all');
 
   const movesContainerRef = useRef<HTMLDivElement>(null);
 
@@ -556,41 +562,77 @@ export const SidePanel: React.FC<SidePanelProps> = ({
               </span>
             </div>
 
-            <div className="space-y-2">
-              {TACTICAL_PUZZLES.map((pz, idx) => {
-                const isSelected = workspaceView === 'puzzles' && activePuzzleIndex === idx;
-                const isSolved = solvedSet.has(pz.id);
+            <div className="grid grid-cols-5 gap-1">
+              {(['all', 'easy', 'medium', 'hard', 'master'] as const).map((tier) => {
+                const active = puzzleFilter === tier;
+                const count =
+                  tier === 'all'
+                    ? TACTICAL_PUZZLES.length
+                    : TACTICAL_PUZZLES.filter((p) => getPuzzleDifficulty(p) === tier).length;
                 return (
                   <button
-                    key={pz.id}
+                    key={tier}
                     type="button"
-                    onClick={() => onSelectPuzzle(idx)}
-                    className={`w-full text-left p-3 rounded-md border transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#33362c] border-[#81b64c]'
-                        : 'bg-[#1f1e1b] border-white/8 hover:border-white/20'
+                    onClick={() => setPuzzleFilter(tier)}
+                    className={`py-1.5 px-1 rounded-[4px] text-[10px] font-semibold border transition-colors cursor-pointer text-center leading-tight ${
+                      active
+                        ? 'bg-[#33362c] border-[#81b64c] text-[#f1efe9]'
+                        : 'bg-[#1f1e1b] border-white/8 text-[#9e9b93] hover:text-[#f1efe9]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-xs font-mono text-[#7c7972] shrink-0">
-                          #{idx + 1}
-                        </span>
-                        <span className="text-sm font-bold text-[#f1efe9] truncate">
-                          {pz.title}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {isSolved && <CheckCircle2 className="w-4 h-4 text-[#81b64c]" />}
-                        <span className="text-xs font-mono font-semibold text-[#9e9b93] tabular-nums">
-                          {pz.rating}
-                        </span>
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-[#9e9b93] mt-1">{pz.theme}</p>
+                    <span className="block capitalize">{tier}</span>
+                    <span className="font-mono text-[9px] text-[#7c7972]">{count}</span>
                   </button>
                 );
               })}
+            </div>
+
+            <div className="space-y-2">
+              {TACTICAL_PUZZLES.map((pz, idx) => ({ pz, idx }))
+                .filter(({ pz }) => puzzleFilter === 'all' || getPuzzleDifficulty(pz) === puzzleFilter)
+                .map(({ pz, idx }) => {
+                  const isSelected = workspaceView === 'puzzles' && activePuzzleIndex === idx;
+                  const isSolved = solvedSet.has(pz.id);
+                  const diff = getPuzzleDifficulty(pz);
+                  const diffMeta = PUZZLE_DIFFICULTY_META[diff];
+                  return (
+                    <button
+                      key={pz.id}
+                      type="button"
+                      onClick={() => onSelectPuzzle(idx)}
+                      className={`w-full text-left p-3 rounded-md border transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#33362c] border-[#81b64c]'
+                          : 'bg-[#1f1e1b] border-white/8 hover:border-white/20'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-xs font-mono text-[#7c7972] shrink-0">
+                            #{idx + 1}
+                          </span>
+                          <span className="text-sm font-bold text-[#f1efe9] truncate">
+                            {pz.title}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isSolved && <CheckCircle2 className="w-4 h-4 text-[#81b64c]" />}
+                          <span className="text-xs font-mono font-semibold text-[#9e9b93] tabular-nums">
+                            {pz.rating}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 mt-1">
+                        <p className="text-[11px] text-[#9e9b93] truncate">{pz.theme}</p>
+                        <span
+                          className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border shrink-0 ${diffMeta.bgClass} ${diffMeta.colorClass}`}
+                        >
+                          {diffMeta.label}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
             </div>
           </div>
         )}

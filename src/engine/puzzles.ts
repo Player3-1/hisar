@@ -1,5 +1,39 @@
-import { Piece, PieceType, PuzzleDefinition, Side } from '../types/game';
+import { Piece, PieceType, PuzzleDefinition, PuzzleDifficulty, Side } from '../types/game';
 import { BOARD_SIZE } from './rules';
+
+export function getPuzzleDifficulty(puzzle: PuzzleDefinition): PuzzleDifficulty {
+  if (puzzle.difficulty) return puzzle.difficulty;
+  if (puzzle.rating < 1150) return 'easy';
+  if (puzzle.rating < 1600) return 'medium';
+  if (puzzle.rating < 1950) return 'hard';
+  return 'master';
+}
+
+export const PUZZLE_DIFFICULTY_META: Record<
+  PuzzleDifficulty,
+  { label: string; colorClass: string; bgClass: string }
+> = {
+  easy: {
+    label: 'Easy',
+    colorClass: 'text-[#81b64c]',
+    bgClass: 'bg-[#81b64c]/15 border-[#81b64c]/30',
+  },
+  medium: {
+    label: 'Medium',
+    colorClass: 'text-[#f59e0b]',
+    bgClass: 'bg-[#f59e0b]/15 border-[#f59e0b]/30',
+  },
+  hard: {
+    label: 'Hard',
+    colorClass: 'text-[#fb7185]',
+    bgClass: 'bg-[#fb7185]/15 border-[#fb7185]/30',
+  },
+  master: {
+    label: 'Master',
+    colorClass: 'text-[#c084fc]',
+    bgClass: 'bg-[#c084fc]/15 border-[#c084fc]/35',
+  },
+};
 
 function emptyBoard(): (Piece | null)[][] {
   return Array.from({ length: BOARD_SIZE }, () =>
@@ -630,5 +664,482 @@ export const TACTICAL_PUZZLES: PuzzleDefinition[] = [
       { row: 6, col: 3, type: 'kale', side: 'light' },
     ]),
     solution: [{ from: { row: 1, col: 3 }, to: { row: 0, col: 3 } }],
+  },
+  {
+    id: 'pz-26-kama-deflection-shield',
+    title: 'Kama Deflection Shield',
+    rating: 2180,
+    difficulty: 'master',
+    theme: 'Castle in 2 · Deflection (!!)',
+    description: 'Offer your Kama to deflect the enemy Kama off the d-file so your Gunner blasts the Castle!',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 1, col: 3, type: 'kale', side: 'dark' },
+      { row: 2, col: 3, type: 'kama', side: 'dark' },
+      { row: 1, col: 2, type: 'oncu', side: 'dark' },
+      { row: 1, col: 4, type: 'oncu', side: 'dark' },
+      { row: 2, col: 2, type: 'oncu', side: 'dark' },
+      { row: 2, col: 4, type: 'oncu', side: 'dark' },
+      { row: 4, col: 3, type: 'topcu', side: 'light' },
+      { row: 5, col: 6, type: 'kama', side: 'light' },
+      { row: 6, col: 3, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 5, col: 6 },
+        to: { row: 3, col: 4 },
+        reply: { from: { row: 2, col: 3 }, to: { row: 3, col: 4 } },
+      },
+      {
+        from: { row: 4, col: 3 },
+        to: { row: 1, col: 3 },
+      },
+    ],
+  },
+  {
+    id: 'pz-27-frog-vault-strike',
+    title: 'Frog Vault Sacrifice',
+    rating: 1760,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Frog Leap',
+    description: 'Leap your Frog straight over the blocker onto d6 to lure the Dark Castle into your Kama!',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 0, col: 3, type: 'kale', side: 'dark' },
+      { row: 1, col: 3, type: 'muhafiz', side: 'dark' },
+      { row: 0, col: 2, type: 'oncu', side: 'dark' },
+      { row: 0, col: 4, type: 'oncu', side: 'dark' },
+      { row: 2, col: 2, type: 'oncu', side: 'dark' },
+      { row: 3, col: 1, type: 'frog', side: 'light' },
+      { row: 3, col: 5, type: 'kama', side: 'light' },
+      { row: 6, col: 3, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 3, col: 1 },
+        to: { row: 1, col: 3 },
+        reply: { from: { row: 0, col: 3 }, to: { row: 1, col: 3 } },
+      },
+      {
+        from: { row: 3, col: 5 },
+        to: { row: 1, col: 3 },
+      },
+    ],
+  },
+  {
+    id: 'pz-28-guardian-corridor-sweep',
+    title: 'Guardian Rank Strike',
+    rating: 1840,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Guardian Slide',
+    description: 'Pull the Dark Castle onto the open 6th rank so your Guardian slides straight across to strike it!',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 0, col: 5, type: 'kale', side: 'dark' },
+      { row: 1, col: 5, type: 'muhafiz', side: 'dark' },
+      { row: 0, col: 2, type: 'oncu', side: 'dark' },
+      { row: 0, col: 3, type: 'oncu', side: 'dark' },
+      { row: 0, col: 4, type: 'oncu', side: 'dark' },
+      { row: 1, col: 0, type: 'guardian', side: 'light' },
+      { row: 3, col: 3, type: 'kama', side: 'light' },
+      { row: 6, col: 2, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 3, col: 3 },
+        to: { row: 1, col: 5 },
+        reply: { from: { row: 0, col: 5 }, to: { row: 1, col: 5 } },
+      },
+      {
+        from: { row: 1, col: 0 },
+        to: { row: 1, col: 5 },
+      },
+    ],
+  },
+  {
+    id: 'pz-29-black-kama-deflection',
+    title: 'Shadow Kama Deflection',
+    rating: 2210,
+    difficulty: 'master',
+    theme: 'Castle in 2 · Deflection (Black)',
+    description: 'Black to move. Lure the White Kama off the d-file with a decoy Kama so your Gunner crashes through.',
+    playerSide: 'dark',
+    board: buildBoard([
+      { row: 0, col: 3, type: 'kale', side: 'dark' },
+      { row: 1, col: 6, type: 'kama', side: 'dark' },
+      { row: 2, col: 3, type: 'topcu', side: 'dark' },
+      { row: 4, col: 3, type: 'kama', side: 'light' },
+      { row: 5, col: 3, type: 'kale', side: 'light' },
+      { row: 4, col: 2, type: 'oncu', side: 'light' },
+      { row: 4, col: 4, type: 'oncu', side: 'light' },
+      { row: 5, col: 2, type: 'oncu', side: 'light' },
+      { row: 5, col: 4, type: 'oncu', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 1, col: 6 },
+        to: { row: 3, col: 4 },
+        reply: { from: { row: 4, col: 3 }, to: { row: 3, col: 4 } },
+      },
+      {
+        from: { row: 2, col: 3 },
+        to: { row: 5, col: 3 },
+      },
+    ],
+  },
+  {
+    id: 'pz-30-hopper-frog-relay',
+    title: 'Hopper & Frog Vault',
+    rating: 1780,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Sacrifice & Leap',
+    description: 'Sacrifice the Hopper on e6, then vault your Frog over the Scout to seal the win.',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 0, col: 4, type: 'kale', side: 'dark' },
+      { row: 1, col: 4, type: 'topcu', side: 'dark' },
+      { row: 0, col: 3, type: 'oncu', side: 'dark' },
+      { row: 0, col: 5, type: 'oncu', side: 'dark' },
+      { row: 2, col: 5, type: 'oncu', side: 'dark' },
+      { row: 2, col: 3, type: 'cekirge', side: 'light' },
+      { row: 3, col: 6, type: 'frog', side: 'light' },
+      { row: 6, col: 2, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 2, col: 3 },
+        to: { row: 1, col: 4 },
+        reply: { from: { row: 0, col: 4 }, to: { row: 1, col: 4 } },
+      },
+      {
+        from: { row: 3, col: 6 },
+        to: { row: 1, col: 4 },
+      },
+    ],
+  },
+  {
+    id: 'pz-31-double-sac-frog-finish',
+    title: 'Overloaded c5 Square',
+    rating: 2120,
+    difficulty: 'master',
+    theme: 'Castle in 3 · Double Sacrifice',
+    description: 'Overload c5 with Hopper and Gunner sacrifices before delivering the Frog leap coup de grace!',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 1, col: 2, type: 'kale', side: 'dark' },
+      { row: 2, col: 2, type: 'oncu', side: 'dark' },
+      { row: 2, col: 4, type: 'topcu', side: 'dark' },
+      { row: 1, col: 1, type: 'oncu', side: 'dark' },
+      { row: 0, col: 2, type: 'oncu', side: 'dark' },
+      { row: 3, col: 1, type: 'cekirge', side: 'light' },
+      { row: 4, col: 0, type: 'frog', side: 'light' },
+      { row: 5, col: 2, type: 'topcu', side: 'light' },
+      { row: 6, col: 4, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 3, col: 1 },
+        to: { row: 2, col: 2 },
+        reply: { from: { row: 2, col: 4 }, to: { row: 2, col: 2 } },
+      },
+      {
+        from: { row: 5, col: 2 },
+        to: { row: 2, col: 2 },
+        reply: { from: { row: 1, col: 2 }, to: { row: 2, col: 2 } },
+      },
+      {
+        from: { row: 4, col: 0 },
+        to: { row: 2, col: 2 },
+      },
+    ],
+  },
+  {
+    id: 'pz-32-black-guardian-sweep',
+    title: 'Iron Guardian Strike',
+    rating: 1890,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Guardian (Black)',
+    description: 'Black to move. Lure the White Castle onto f3 so your Guardian slides cleanly across the 3rd rank.',
+    playerSide: 'dark',
+    board: buildBoard([
+      { row: 0, col: 2, type: 'kale', side: 'dark' },
+      { row: 2, col: 3, type: 'kama', side: 'dark' },
+      { row: 4, col: 0, type: 'guardian', side: 'dark' },
+      { row: 3, col: 1, type: 'oncu', side: 'light' },
+      { row: 3, col: 3, type: 'oncu', side: 'light' },
+      { row: 4, col: 5, type: 'muhafiz', side: 'light' },
+      { row: 5, col: 5, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 2, col: 3 },
+        to: { row: 4, col: 5 },
+        reply: { from: { row: 5, col: 5 }, to: { row: 4, col: 5 } },
+      },
+      {
+        from: { row: 4, col: 0 },
+        to: { row: 4, col: 5 },
+      },
+    ],
+  },
+  {
+    id: 'pz-33-frog-kama-guardian-trio',
+    title: 'The Sacred Trio',
+    rating: 2260,
+    difficulty: 'master',
+    theme: 'Castle in 3 · Master Sacrifice',
+    description: 'Coordinate Frog leap, Kama deflection, and a clean Guardian file strike onto the lured Castle!',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 1, col: 4, type: 'kale', side: 'dark' },
+      { row: 1, col: 3, type: 'muhafiz', side: 'dark' },
+      { row: 2, col: 4, type: 'kama', side: 'dark' },
+      { row: 2, col: 2, type: 'topcu', side: 'dark' },
+      { row: 0, col: 3, type: 'oncu', side: 'dark' },
+      { row: 0, col: 5, type: 'oncu', side: 'dark' },
+      { row: 3, col: 3, type: 'oncu', side: 'dark' },
+      { row: 4, col: 2, type: 'frog', side: 'light' },
+      { row: 4, col: 6, type: 'kama', side: 'light' },
+      { row: 5, col: 4, type: 'guardian', side: 'light' },
+      { row: 6, col: 0, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 4, col: 2 },
+        to: { row: 2, col: 4 },
+        reply: { from: { row: 2, col: 2 }, to: { row: 2, col: 4 } },
+      },
+      {
+        from: { row: 4, col: 6 },
+        to: { row: 2, col: 4 },
+        reply: { from: { row: 1, col: 4 }, to: { row: 2, col: 4 } },
+      },
+      {
+        from: { row: 5, col: 4 },
+        to: { row: 2, col: 4 },
+      },
+    ],
+  },
+  {
+    id: 'pz-34-black-hopper-kama-trap',
+    title: 'Black Hopper Decoy',
+    rating: 1690,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Deflection (Black)',
+    description: 'Black to move. Sacrifice the Hopper forward-diagonally to open your Kama’s lethal diagonal.',
+    playerSide: 'dark',
+    board: buildBoard([
+      { row: 0, col: 4, type: 'kale', side: 'dark' },
+      { row: 3, col: 4, type: 'kama', side: 'dark' },
+      { row: 4, col: 1, type: 'cekirge', side: 'dark' },
+      { row: 5, col: 2, type: 'muhafiz', side: 'light' },
+      { row: 5, col: 1, type: 'oncu', side: 'light' },
+      { row: 5, col: 3, type: 'oncu', side: 'light' },
+      { row: 6, col: 2, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 4, col: 1 },
+        to: { row: 5, col: 2 },
+        reply: { from: { row: 6, col: 2 }, to: { row: 5, col: 2 } },
+      },
+      {
+        from: { row: 3, col: 4 },
+        to: { row: 5, col: 2 },
+      },
+    ],
+  },
+  {
+    id: 'pz-35-sqoot-backrank-lure',
+    title: 'Sqoot Back-Rank Lure',
+    rating: 1910,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Sqoot Sacrifice',
+    description: 'Strike 3 squares diagonally with your Sqoot to yank the Dark Castle onto the Kama’s sights.',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 0, col: 3, type: 'muhafiz', side: 'dark' },
+      { row: 0, col: 4, type: 'kale', side: 'dark' },
+      { row: 1, col: 1, type: 'oncu', side: 'dark' },
+      { row: 1, col: 5, type: 'oncu', side: 'dark' },
+      { row: 2, col: 5, type: 'kama', side: 'light' },
+      { row: 3, col: 0, type: 'sqoot', side: 'light' },
+      { row: 6, col: 3, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 3, col: 0 },
+        to: { row: 0, col: 3 },
+        reply: { from: { row: 0, col: 4 }, to: { row: 0, col: 3 } },
+      },
+      {
+        from: { row: 2, col: 5 },
+        to: { row: 0, col: 3 },
+      },
+    ],
+  },
+  {
+    id: 'pz-36-black-frog-sqoot-trap',
+    title: 'Frog & Sqoot Guillotine',
+    rating: 2160,
+    difficulty: 'master',
+    theme: 'Castle in 2 · Frog Leap (Black)',
+    description: 'Black to move. Vault your Frog over the Scout to pull the White Castle under the Sqoot’s hammer.',
+    playerSide: 'dark',
+    board: buildBoard([
+      { row: 0, col: 5, type: 'kale', side: 'dark' },
+      { row: 1, col: 2, type: 'sqoot', side: 'dark' },
+      { row: 2, col: 0, type: 'frog', side: 'dark' },
+      { row: 3, col: 1, type: 'oncu', side: 'light' },
+      { row: 4, col: 2, type: 'oncu', side: 'light' },
+      { row: 4, col: 1, type: 'oncu', side: 'light' },
+      { row: 4, col: 3, type: 'oncu', side: 'light' },
+      { row: 5, col: 2, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 2, col: 0 },
+        to: { row: 4, col: 2 },
+        reply: { from: { row: 5, col: 2 }, to: { row: 4, col: 2 } },
+      },
+      {
+        from: { row: 1, col: 2 },
+        to: { row: 4, col: 2 },
+      },
+    ],
+  },
+  {
+    id: 'pz-37-gunner-guard-finish',
+    title: 'Quiet Guard Execution',
+    rating: 1720,
+    difficulty: 'hard',
+    theme: 'Castle in 2 · Deflection',
+    description: 'Sacrifice the Gunner on f6 so your humble Guard captures the exposed Dark Castle.',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 0, col: 5, type: 'kale', side: 'dark' },
+      { row: 1, col: 5, type: 'topcu', side: 'dark' },
+      { row: 0, col: 4, type: 'oncu', side: 'dark' },
+      { row: 0, col: 6, type: 'oncu', side: 'dark' },
+      { row: 2, col: 4, type: 'muhafiz', side: 'light' },
+      { row: 4, col: 5, type: 'topcu', side: 'light' },
+      { row: 6, col: 3, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 4, col: 5 },
+        to: { row: 1, col: 5 },
+        reply: { from: { row: 0, col: 5 }, to: { row: 1, col: 5 } },
+      },
+      {
+        from: { row: 2, col: 4 },
+        to: { row: 1, col: 5 },
+      },
+    ],
+  },
+  {
+    id: 'pz-38-black-deflection-cascade',
+    title: 'Black Cascade',
+    rating: 2310,
+    difficulty: 'master',
+    theme: 'Castle in 3 · Cascade (Black)',
+    description: 'Black to move. Sacrifice Hopper then Kama on d2, then let your Guardian slide straight down the d-file!',
+    playerSide: 'dark',
+    board: buildBoard([
+      { row: 0, col: 0, type: 'kale', side: 'dark' },
+      { row: 0, col: 3, type: 'guardian', side: 'dark' },
+      { row: 3, col: 5, type: 'kama', side: 'dark' },
+      { row: 4, col: 2, type: 'cekirge', side: 'dark' },
+      { row: 2, col: 2, type: 'oncu', side: 'light' },
+      { row: 5, col: 1, type: 'topcu', side: 'light' },
+      { row: 5, col: 3, type: 'muhafiz', side: 'light' },
+      { row: 6, col: 2, type: 'oncu', side: 'light' },
+      { row: 6, col: 4, type: 'oncu', side: 'light' },
+      { row: 6, col: 3, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 4, col: 2 },
+        to: { row: 5, col: 3 },
+        reply: { from: { row: 5, col: 1 }, to: { row: 5, col: 3 } },
+      },
+      {
+        from: { row: 3, col: 5 },
+        to: { row: 5, col: 3 },
+        reply: { from: { row: 6, col: 3 }, to: { row: 5, col: 3 } },
+      },
+      {
+        from: { row: 0, col: 3 },
+        to: { row: 5, col: 3 },
+      },
+    ],
+  },
+  {
+    id: 'pz-39-white-grand-deflection',
+    title: 'Grandmaster e-File Strike',
+    rating: 2380,
+    difficulty: 'master',
+    theme: 'Castle in 3 · Grand Finale',
+    description: 'Leap the Frog, deflect with the Kama, and fire your Guardian straight up the open e-file!',
+    playerSide: 'light',
+    board: buildBoard([
+      { row: 1, col: 4, type: 'kale', side: 'dark' },
+      { row: 2, col: 4, type: 'kama', side: 'dark' },
+      { row: 2, col: 1, type: 'topcu', side: 'dark' },
+      { row: 1, col: 3, type: 'oncu', side: 'dark' },
+      { row: 1, col: 5, type: 'oncu', side: 'dark' },
+      { row: 0, col: 4, type: 'oncu', side: 'dark' },
+      { row: 3, col: 3, type: 'oncu', side: 'dark' },
+      { row: 4, col: 3, type: 'oncu', side: 'dark' },
+      { row: 4, col: 2, type: 'frog', side: 'light' },
+      { row: 4, col: 6, type: 'kama', side: 'light' },
+      { row: 6, col: 4, type: 'guardian', side: 'light' },
+      { row: 6, col: 0, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 4, col: 2 },
+        to: { row: 2, col: 4 },
+        reply: { from: { row: 2, col: 1 }, to: { row: 2, col: 4 } },
+      },
+      {
+        from: { row: 4, col: 6 },
+        to: { row: 2, col: 4 },
+        reply: { from: { row: 1, col: 4 }, to: { row: 2, col: 4 } },
+      },
+      {
+        from: { row: 6, col: 4 },
+        to: { row: 2, col: 4 },
+      },
+    ],
+  },
+  {
+    id: 'pz-40-black-sqoot-sacrifice',
+    title: 'Sqoot Diagonal Execution',
+    rating: 1960,
+    difficulty: 'master',
+    theme: 'Castle in 2 · Sqoot (Black)',
+    description: 'Black to move. Slash 3 squares diagonally with your Sqoot to drag the White Castle into the Kama trap.',
+    playerSide: 'dark',
+    board: buildBoard([
+      { row: 0, col: 4, type: 'kale', side: 'dark' },
+      { row: 1, col: 4, type: 'sqoot', side: 'dark' },
+      { row: 6, col: 3, type: 'kama', side: 'dark' },
+      { row: 4, col: 1, type: 'muhafiz', side: 'light' },
+      { row: 5, col: 0, type: 'oncu', side: 'light' },
+      { row: 6, col: 1, type: 'oncu', side: 'light' },
+      { row: 5, col: 1, type: 'kale', side: 'light' },
+    ]),
+    solution: [
+      {
+        from: { row: 1, col: 4 },
+        to: { row: 4, col: 1 },
+        reply: { from: { row: 5, col: 1 }, to: { row: 4, col: 1 } },
+      },
+      {
+        from: { row: 6, col: 3 },
+        to: { row: 4, col: 1 },
+      },
+    ],
   },
 ];

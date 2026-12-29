@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BOARD_SIZE, FILES, RANKS, getMovesForPiece } from '../engine/rules';
-import { BoardArrow, BoardTheme, Coord, Move, MoveBadge, Piece, Side } from '../types/game';
+import { BoardArrow, BoardTheme, Coord, Move, MoveBadge, MoveRecord, Piece, Side } from '../types/game';
 import { PieceIcon } from './PieceIcon';
 
 interface GameBoardProps {
@@ -12,6 +12,7 @@ interface GameBoardProps {
   selected: Coord | null;
   legalMovesForSelected: Move[];
   lastMove: Move | null;
+  history?: MoveRecord[];
   hintMove?: Move | null;
   moveBadge?: MoveBadge | null;
   onSelectSquare: (coord: Coord) => void;
@@ -50,6 +51,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
   selected,
   legalMovesForSelected,
   lastMove,
+  history,
   hintMove = null,
   moveBadge = null,
   onSelectSquare,
@@ -313,7 +315,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
       if (!isAlreadySelected) {
         onSelectSquare({ row, col });
       }
-      const moves = getMovesForPiece(board, { row, col }, true);
+      const moves = getMovesForPiece(board, { row, col }, true, history);
       dragSessionRef.current = {
         piece: clickedPiece,
         from: { row, col },

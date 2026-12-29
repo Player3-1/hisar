@@ -163,7 +163,7 @@ export function getMinAttackerValue(
   const dirForward = attackerSide === 'light' ? -1 : 1;
   let minVal = Infinity;
 
-  // 1. Orthogonal rays (Guardian full range sweeping over enemy pieces; Gunner/Sqoot up to 3 blocked by ANY piece; Castle/Guard/Hopper 1 square)
+  // 1. Orthogonal rays (Guardian full range; Gunner/Sqoot up to 3; Castle/Guard/Hopper 1 square; ALL blocked by any piece)
   const orthoDirs = [
     [-1, 0],
     [1, 0],
@@ -171,7 +171,6 @@ export function getMinAttackerValue(
     [0, 1],
   ];
   for (const [dr, dc] of orthoDirs) {
-    let blockedByEnemy = false;
     for (let step = 1; step < BOARD_SIZE; step++) {
       const nr = targetRow + dr * step;
       const nc = targetCol + dc * step;
@@ -181,30 +180,25 @@ export function getMinAttackerValue(
       if (p.side === attackerSide) {
         if (p.type === 'guardian') {
           if (PIECE_VALUES.guardian < minVal) minVal = PIECE_VALUES.guardian;
-        } else if (!blockedByEnemy) {
-          if (step <= 3 && p.type === 'topcu') {
-            if (PIECE_VALUES.topcu < minVal) minVal = PIECE_VALUES.topcu;
-          } else if (step <= 3 && p.type === 'sqoot') {
-            if (PIECE_VALUES.sqoot < minVal) minVal = PIECE_VALUES.sqoot;
-          } else if (step === 1 && p.type === 'kale') {
-            if (PIECE_VALUES.kale < minVal) minVal = PIECE_VALUES.kale;
-          } else if (step === 1 && p.type === 'muhafiz' && dr === -dirForward) {
-            if (PIECE_VALUES.muhafiz < minVal) minVal = PIECE_VALUES.muhafiz;
-          } else if (step === 1 && p.type === 'cekirge' && (dr === -dirForward || dr === dirForward)) {
-            if (PIECE_VALUES.cekirge < minVal) minVal = PIECE_VALUES.cekirge;
-          } else if (step === 1 && p.type === 'frog') {
-            if (PIECE_VALUES.frog < minVal) minVal = PIECE_VALUES.frog;
-          }
+        } else if (step <= 3 && p.type === 'topcu') {
+          if (PIECE_VALUES.topcu < minVal) minVal = PIECE_VALUES.topcu;
+        } else if (step <= 3 && p.type === 'sqoot') {
+          if (PIECE_VALUES.sqoot < minVal) minVal = PIECE_VALUES.sqoot;
+        } else if (step === 1 && p.type === 'kale') {
+          if (PIECE_VALUES.kale < minVal) minVal = PIECE_VALUES.kale;
+        } else if (step === 1 && p.type === 'muhafiz' && dr === -dirForward) {
+          if (PIECE_VALUES.muhafiz < minVal) minVal = PIECE_VALUES.muhafiz;
+        } else if (step === 1 && p.type === 'cekirge' && (dr === -dirForward || dr === dirForward)) {
+          if (PIECE_VALUES.cekirge < minVal) minVal = PIECE_VALUES.cekirge;
+        } else if (step === 1 && p.type === 'frog') {
+          if (PIECE_VALUES.frog < minVal) minVal = PIECE_VALUES.frog;
         }
-        // Friendly pieces block every orthogonal attacker including Guardians
-        break;
       }
-      // Enemy piece blocks Gunner/Sqoot/etc., but an attacker-side Guardian can sweep over it
-      blockedByEnemy = true;
+      break; // Any piece blocks orthogonal slide (Guardian no longer jumps)
     }
   }
 
-  // 2. Diagonal rays (Sqoot up to 3 squares, Kama up to 2 squares, Hopper 1 square diag, Scout/Guard 1 square forward-diag)
+  // 2. Diagonal rays (Guardian full range, Sqoot up to 3 squares, Kama up to 2 squares, Hopper 1 square diag, Scout/Guard 1 square forward-diag)
   const diagDirs = [
     [-1, -1],
     [-1, 1],
@@ -212,14 +206,16 @@ export function getMinAttackerValue(
     [1, 1],
   ];
   for (const [dr, dc] of diagDirs) {
-    for (let step = 1; step <= 3; step++) {
+    for (let step = 1; step < BOARD_SIZE; step++) {
       const nr = targetRow + dr * step;
       const nc = targetCol + dc * step;
       if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) break;
       const p = board[nr][nc];
       if (!p) continue;
       if (p.side === attackerSide) {
-        if (p.type === 'sqoot') {
+        if (p.type === 'guardian') {
+          if (PIECE_VALUES.guardian < minVal) minVal = PIECE_VALUES.guardian;
+        } else if (step <= 3 && p.type === 'sqoot') {
           if (PIECE_VALUES.sqoot < minVal) minVal = PIECE_VALUES.sqoot;
         } else if (step <= 2 && p.type === 'kama') {
           if (PIECE_VALUES.kama < minVal) minVal = PIECE_VALUES.kama;
@@ -304,7 +300,6 @@ function findCheapestAttackerCoord(
     [0, 1],
   ];
   for (const [dr, dc] of orthoDirs) {
-    let blockedByEnemy = false;
     for (let step = 1; step < BOARD_SIZE; step++) {
       const nr = targetRow + dr * step;
       const nc = targetCol + dc * step;
@@ -312,22 +307,18 @@ function findCheapestAttackerCoord(
       const p = board[nr][nc];
       if (!p) continue;
       if (p.side === attackerSide) {
-        if (p.type === 'guardian') {
-          tryPick(nr, nc, 'guardian');
-        } else if (!blockedByEnemy) {
-          if (step <= 3 && p.type === 'topcu') tryPick(nr, nc, 'topcu');
-          else if (step <= 3 && p.type === 'sqoot') tryPick(nr, nc, 'sqoot');
-          else if (step === 1 && p.type === 'kale') tryPick(nr, nc, 'kale');
-          else if (step === 1 && p.type === 'muhafiz' && dr === -dirForward) tryPick(nr, nc, 'muhafiz');
-          else if (step === 1 && p.type === 'cekirge' && (dr === -dirForward || dr === dirForward)) {
-            tryPick(nr, nc, 'cekirge');
-          } else if (step === 1 && p.type === 'frog') {
-            tryPick(nr, nc, 'frog');
-          }
+        if (p.type === 'guardian') tryPick(nr, nc, 'guardian');
+        else if (step <= 3 && p.type === 'topcu') tryPick(nr, nc, 'topcu');
+        else if (step <= 3 && p.type === 'sqoot') tryPick(nr, nc, 'sqoot');
+        else if (step === 1 && p.type === 'kale') tryPick(nr, nc, 'kale');
+        else if (step === 1 && p.type === 'muhafiz' && dr === -dirForward) tryPick(nr, nc, 'muhafiz');
+        else if (step === 1 && p.type === 'cekirge' && (dr === -dirForward || dr === dirForward)) {
+          tryPick(nr, nc, 'cekirge');
+        } else if (step === 1 && p.type === 'frog') {
+          tryPick(nr, nc, 'frog');
         }
-        break;
       }
-      blockedByEnemy = true;
+      break;
     }
   }
 
@@ -338,14 +329,15 @@ function findCheapestAttackerCoord(
     [1, 1],
   ];
   for (const [dr, dc] of diagDirs) {
-    for (let step = 1; step <= 3; step++) {
+    for (let step = 1; step < BOARD_SIZE; step++) {
       const nr = targetRow + dr * step;
       const nc = targetCol + dc * step;
       if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) break;
       const p = board[nr][nc];
       if (!p) continue;
       if (p.side === attackerSide) {
-        if (p.type === 'sqoot') tryPick(nr, nc, 'sqoot');
+        if (p.type === 'guardian') tryPick(nr, nc, 'guardian');
+        else if (step <= 3 && p.type === 'sqoot') tryPick(nr, nc, 'sqoot');
         else if (step <= 2 && p.type === 'kama') tryPick(nr, nc, 'kama');
         else if (step === 1 && p.type === 'cekirge') tryPick(nr, nc, 'cekirge');
         else if (step === 1 && p.type === 'frog') tryPick(nr, nc, 'frog');

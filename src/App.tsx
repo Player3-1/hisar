@@ -13,6 +13,7 @@ import { ArrowRight, BookOpen, Lightbulb, RotateCcw } from 'lucide-react';
 import { AdminOpeningModal } from './components/AdminOpeningModal';
 import { AuthModal } from './components/AuthModal';
 import { CoachBar } from './components/CoachBar';
+import { FriendsAndLive } from './components/FriendsAndLive';
 import { GameBoard } from './components/GameBoard';
 import { GameOverModal } from './components/GameOverModal';
 import { MatchReview } from './components/MatchReview';
@@ -23,9 +24,14 @@ import { RankedArena } from './components/RankedArena';
 import { RulesModal } from './components/RulesModal';
 import { SettingsModal } from './components/SettingsModal';
 import { PanelTab, SidePanel } from './components/SidePanel';
+import { SpectatorView } from './components/SpectatorView';
 import { BOT_PROFILES, chooseBotMove, chooseBotMoveForElo } from './engine/bot';
 import { reconstructMatchHistory } from './engine/analysis';
-import { TACTICAL_PUZZLES } from './engine/puzzles';
+import {
+  PUZZLE_DIFFICULTY_META,
+  TACTICAL_PUZZLES,
+  getPuzzleDifficulty,
+} from './engine/puzzles';
 import {
   BOARD_THEMES,
   PIECE_VALUES,
@@ -56,6 +62,7 @@ import {
 } from './services/playerAuth';
 import {
   QUEUE_HEARTBEAT_MS,
+  RankedRoomDoc,
   expireRankedRoomIfNeeded,
   findActiveRoomForPlayer,
   getOpponentFromRoom,
@@ -65,15 +72,22 @@ import {
   leaveRankedQueue,
   resignRankedRoom,
   startRankedBotMatch,
+  subscribeActiveRankedRooms,
   subscribeLobbyStats,
   subscribeOwnQueueDoc,
   subscribeRankedRoom,
   submitRankedMove,
 } from './services/rankedMultiplayer';
 import {
+  getOtherUserFromFriendship,
+  sendFriendRequest,
+  subscribeFriendships,
+} from './services/friends';
+import {
   BoardThemeId,
   BotId,
   Coord,
+  FriendshipDoc,
   GameEndReason,
   GameMode,
   GameResult,
@@ -152,6 +166,11 @@ export default function App() {
     activeTurn: Side;
   } | null>(null);
   const [afkDeadlineAt, setAfkDeadlineAt] = useState<number | null>(null);
+  const [optimisticMove, setOptimisticMove] = useState<{
+    move: Move;
+    baseMoveCount: number;
+  } | null>(null);
+  const [isSubmittingRankedMove, setIsSubmittingRankedMove] = useState<boolean>(false);
   const [socketConnected, setSocketConnected] = useState<boolean>(true);
   const [rankedQueueState, setRankedQueueState] = useState<RankedQueueState>({
     inQueue: false,
@@ -162,9 +181,21 @@ export default function App() {
   const [rankedNotice, setRankedNotice] = useState<string | null>(null);
   const settledRoomIdsRef = useRef<Set<string>>(new Set());
   const enteredRoomIdRef = useRef<string | null>(null);
+  const pairedRoomIdRef = useRef<string | null>(null);
   const botMoveKeyRef = useRef<string | null>(null);
   const expirySentKeyRef = useRef<string | null>(null);
   const rankedMoveBusyRef = useRef<boolean>(false);
+  const lastPlayedMoveCountRef = useRef<number>(-1);
+  const turnAnchorRef = useRef<{
+    roomId: string;
+    moveCount: number;
+    turn: Side;
+    localMs: number;
+    baseLightMs: number;
+    baseDarkMs: number;
+  } | null>(null);
+  const optimisticMoveRef = useRef<{ move: Move; baseMoveCount: number } | null>(null);
+  optimisticMoveRef.current = optimisticMove;
 
   // Puzzle Mode State
   const [activePuzzleIndex, setActivePuzzleIndex] = useState<number>(0);
@@ -198,8 +229,16 @@ export default function App() {
   const [loadingMatches, setLoadingMatches] = useState<boolean>(false);
   const [activeReviewMatch, setActiveReviewMatch] = useState<SavedMatch | null>(null);
 
+  // Friends & Live Spectating
+  const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
+  const [activeRooms, setActiveRooms] = useState<RankedRoomDoc[]>([]);
+  const [spectateRoomId, setSpectateRoomId] = useState<string | null>(null);
+  const [spectateRoom, setSpectateRoom] = useState<RankedRoomDoc | null>(null);
+
   const historyRef = useRef<MoveRecord[]>(history);
   historyRef.current = history;
+  const viewIndexRef = useRef<number>(viewIndex);
+  viewIndexRef.current = viewIndex;
   const gameModeRef = useRef<GameMode>(gameMode);
   gameModeRef.current = gameMode;
   const playerSideRef = useRef<Side>(playerSide);
@@ -224,6 +263,68 @@ export default function App() {
   useEffect(() => {
     refreshSavedMatches();
   }, [playerSession?.profile.usernameKey, refreshSavedMatches]);
+
+  // Subscribe to signed-in player's friendships
+  useEffect(() => {
+    const myKey = playerSession?.profile.usernameKey;
+    if (!myKey) {
+      setFriendships([]);
+      return;
+    }
+    return subscribeFriendships(myKey, (list) => setFriendships(list));
+  }, [playerSession?.profile.usernameKey]);
+
+  // Subscribe to live ranked matches when viewing Friends & Live or Ranked Arena
+  useEffect(() => {
+    if (workspaceView !== 'social' && workspaceView !== 'ranked') return;
+    return subscribeActiveRankedRooms((rooms) => setActiveRooms(rooms));
+  }, [workspaceView]);
+
+  // Subscribe to the spectated room when in read-only spectator view
+  useEffect(() => {
+    if (workspaceView !== 'spectate' || !spectateRoomId) {
+      setSpectateRoom(null);
+      return;
+    }
+    return subscribeRankedRoom(spectateRoomId, (room) => setSpectateRoom(room));
+  }, [workspaceView, spectateRoomId]);
+
+  const friendKeys = useMemo(() => {
+    const myKey = playerSession?.profile.usernameKey ?? '';
+    const keys = new Set<string>();
+    if (!myKey) return keys;
+    for (const f of friendships) {
+      keys.add(getOtherUserFromFriendship(f, myKey).key);
+    }
+    return keys;
+  }, [friendships, playerSession?.profile.usernameKey]);
+
+  const handleQuickAddFriend = useCallback(
+    async (targetUsername: string) => {
+      if (!playerSession) return;
+      try {
+        const res = await sendFriendRequest(playerSession, targetUsername);
+        if (res.status === 'sent') {
+          setRankedNotice(`Friend request sent to ${res.targetName}.`);
+        } else if (res.status === 'accepted') {
+          setRankedNotice(`You and ${res.targetName} are now friends!`);
+        } else if (res.status === 'already_friends') {
+          setRankedNotice(`${res.targetName} is already your friend.`);
+        } else {
+          setRankedNotice(`Friend request already sent to ${res.targetName}.`);
+        }
+      } catch (err) {
+        setRankedNotice(err instanceof Error ? err.message : 'Could not send friend request.');
+      }
+    },
+    [playerSession]
+  );
+
+  const handleWatchRoom = useCallback((roomId: string) => {
+    setSpectateRoom(null);
+    setSpectateRoomId(roomId);
+    setWorkspaceView('spectate');
+  }, []);
 
   const archiveCompletedMatch = useCallback(
     (params: {
@@ -431,6 +532,8 @@ export default function App() {
 
     const handlePaired = (roomId: string) => {
       if (cancelled || settledRoomIdsRef.current.has(roomId)) return;
+      if (pairedRoomIdRef.current === roomId) return;
+      pairedRoomIdRef.current = roomId;
       setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
       setRankedNotice(null);
       setRankedMatchId(roomId);
@@ -482,6 +585,7 @@ export default function App() {
     const curSession = playerSession;
     const activeRoomId = rankedMatchId;
     let botTimer: number | null = null;
+    let botRetryTimer: number | null = null;
     let cancelled = false;
 
     const unsubRoom = subscribeRankedRoom(
@@ -495,8 +599,41 @@ export default function App() {
         const opp = getOpponentFromRoom(room, yourSide);
         const isFirstEntry = enteredRoomIdRef.current !== room.id;
         const prevLen = historyRef.current.length;
+        const wasViewingLive = viewIndexRef.current === prevLen - 1;
+        const now = Date.now();
 
-        const elapsed = Math.max(0, Date.now() - room.turnStartedAtMs);
+        // Anchor timers to the local device clock to prevent cross-device clock skew
+        const prevAnchor = turnAnchorRef.current;
+        const isNewTurn =
+          isFirstEntry ||
+          !prevAnchor ||
+          prevAnchor.roomId !== room.id ||
+          prevAnchor.moveCount !== room.moves.length ||
+          prevAnchor.turn !== room.turn;
+
+        if (isNewTurn) {
+          const activeBaseMs = room.turn === 'light' ? room.lightTimeMs : room.darkTimeMs;
+          let initialElapsed = 0;
+          if (isFirstEntry) {
+            const rawElapsed = Math.max(0, now - room.turnStartedAtMs);
+            // Guard against skewed clocks draining a brand-new game immediately
+            initialElapsed =
+              room.moves.length === 0
+                ? Math.min(rawElapsed, 15_000)
+                : Math.min(rawElapsed, activeBaseMs);
+          }
+          turnAnchorRef.current = {
+            roomId: room.id,
+            moveCount: room.moves.length,
+            turn: room.turn,
+            localMs: now - initialElapsed,
+            baseLightMs: room.lightTimeMs,
+            baseDarkMs: room.darkTimeMs,
+          };
+        }
+
+        const anchor = turnAnchorRef.current!;
+        const elapsed = Math.max(0, now - anchor.localMs);
         const curLightMs =
           room.turn === 'light' ? Math.max(0, room.lightTimeMs - elapsed) : room.lightTimeMs;
         const curDarkMs =
@@ -506,6 +643,10 @@ export default function App() {
           enteredRoomIdRef.current = room.id;
           botMoveKeyRef.current = null;
           expirySentKeyRef.current = null;
+          rankedMoveBusyRef.current = false;
+          lastPlayedMoveCountRef.current = syncedHistory.length;
+          setOptimisticMove(null);
+          setIsSubmittingRankedMove(false);
           setGameMode('ranked');
           setWorkspaceView('play');
           setActiveTab('moves');
@@ -521,25 +662,40 @@ export default function App() {
           setIsBotThinking(false);
           setRankedNotice(null);
           setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
-        } else if (syncedHistory.length > prevLen) {
-          const lastRec = syncedHistory[syncedHistory.length - 1];
-          if (lastRec.move.promotion) soundFX.playPromote();
-          else if (lastRec.move.captured || (lastRec.move.capturedList?.length ?? 0) > 0)
-            soundFX.playCapture();
-          else soundFX.playMove();
-          setSelected(null);
-          setPendingPromotion(null);
+        } else {
+          // Clear confirmed optimistic move once server history advances past it
+          const opt = optimisticMoveRef.current;
+          if (opt && syncedHistory.length > opt.baseMoveCount) {
+            setOptimisticMove(null);
+            setIsSubmittingRankedMove(false);
+            rankedMoveBusyRef.current = false;
+          }
+          if (syncedHistory.length > lastPlayedMoveCountRef.current) {
+            const lastRec = syncedHistory[syncedHistory.length - 1];
+            if (lastRec.move.promotion) soundFX.playPromote();
+            else if (lastRec.move.captured || (lastRec.move.capturedList?.length ?? 0) > 0)
+              soundFX.playCapture();
+            else soundFX.playMove();
+            lastPlayedMoveCountRef.current = syncedHistory.length;
+          }
+          if (syncedHistory.length > prevLen) {
+            setSelected(null);
+            setPendingPromotion(null);
+            setRankedNotice(null);
+          }
         }
 
         setHistory(syncedHistory);
-        setViewIndex(syncedHistory.length - 1);
+        if (isFirstEntry || room.status === 'ended' || wasViewingLive) {
+          setViewIndex(syncedHistory.length - 1);
+        }
         setTurn(room.turn);
         setLightTime(Math.ceil(curLightMs / 1000));
         setDarkTime(Math.ceil(curDarkMs / 1000));
         setRankedClockState({
           lightTimeMs: room.lightTimeMs,
           darkTimeMs: room.darkTimeMs,
-          turnStartedAt: room.turnStartedAtMs,
+          turnStartedAt: anchor.localMs,
           activeTurn: room.turn,
         });
         setAfkDeadlineAt(room.afkDeadlineAtMs);
@@ -559,9 +715,15 @@ export default function App() {
 
           setRankedClockState(null);
           setAfkDeadlineAt(null);
+          setOptimisticMove(null);
+          setIsSubmittingRankedMove(false);
+          rankedMoveBusyRef.current = false;
           setRankedMatchId(null);
           rankedMatchIdRef.current = null;
           enteredRoomIdRef.current = null;
+          pairedRoomIdRef.current = null;
+          turnAnchorRef.current = null;
+          lastPlayedMoveCountRef.current = -1;
           botMoveKeyRef.current = null;
           setSelected(null);
           setPendingPromotion(null);
@@ -598,7 +760,7 @@ export default function App() {
           return;
         }
 
-        // If this is a Ranked Bot match and it is the bot's turn, commit the bot's move safely
+        // If this is a Ranked Bot match and it is the bot's turn, commit the bot's move safely with retry
         const turnIsBot = room.turn === 'light' ? room.lightIsBot : room.darkIsBot;
         if (turnIsBot) {
           const moveKey = `${room.id}:${room.moves.length}`;
@@ -612,18 +774,51 @@ export default function App() {
               syncedHistory.length > 0
                 ? syncedHistory[syncedHistory.length - 1].boardAfter
                 : initialBoard;
-            botTimer = window.setTimeout(() => {
-              if (cancelled) return;
+            const botTurnStartLocalMs = anchor.localMs;
+
+            const attemptBotMove = (attempt: number) => {
+              if (cancelled || botMoveKeyRef.current !== moveKey) return;
               const botMove = chooseBotMoveForElo(currentBoard, room.turn, targetElo);
-              setIsBotThinking(false);
-              if (botMove) {
-                submitRankedMove(curSession, room.id, botMove, room.moves.length, true).catch(
-                  () => {
-                    botMoveKeyRef.current = null;
-                  }
-                );
+              if (!botMove) {
+                setIsBotThinking(false);
+                return;
               }
-            }, delayMs);
+              const botElapsedMs = Math.max(0, Date.now() - botTurnStartLocalMs);
+              submitRankedMove(
+                curSession,
+                room.id,
+                botMove,
+                room.moves.length,
+                true,
+                botElapsedMs
+              )
+                .then((res) => {
+                  if (cancelled) return;
+                  if (res.ok || res.reason === 'stale' || res.reason === 'ended' || res.reason === 'not_turn') {
+                    setIsBotThinking(false);
+                    return;
+                  }
+                  if (attempt < 2) {
+                    botRetryTimer = window.setTimeout(() => attemptBotMove(attempt + 1), 500 * (attempt + 1));
+                  } else {
+                    setIsBotThinking(false);
+                    botMoveKeyRef.current = null;
+                    setRankedNotice('Opponent move sync delayed. Retrying...');
+                  }
+                })
+                .catch(() => {
+                  if (cancelled) return;
+                  if (attempt < 2) {
+                    botRetryTimer = window.setTimeout(() => attemptBotMove(attempt + 1), 500 * (attempt + 1));
+                  } else {
+                    setIsBotThinking(false);
+                    botMoveKeyRef.current = null;
+                    setRankedNotice('Connection issue syncing opponent move. Please check your internet.');
+                  }
+                });
+            };
+
+            botTimer = window.setTimeout(() => attemptBotMove(0), delayMs);
           }
         } else {
           setIsBotThinking(false);
@@ -638,6 +833,7 @@ export default function App() {
       cancelled = true;
       unsubRoom();
       if (botTimer !== null) window.clearTimeout(botTimer);
+      if (botRetryTimer !== null) window.clearTimeout(botRetryTimer);
     };
   }, [
     rankedMatchId,
@@ -651,14 +847,60 @@ export default function App() {
     throw firestoreFatalError;
   }
 
-  const liveRecord = history.length > 0 ? history[history.length - 1] : null;
+  const effectiveHistory = useMemo(() => {
+    if (
+      gameMode !== 'ranked' ||
+      !optimisticMove ||
+      optimisticMove.baseMoveCount !== history.length
+    ) {
+      return history;
+    }
+    const prevRec = history.length > 0 ? history[history.length - 1] : null;
+    const baseBoard = prevRec ? prevRec.boardAfter : initialBoard;
+    const prevCapturedByLight = prevRec ? prevRec.capturedByLight : [];
+    const prevCapturedByDark = prevRec ? prevRec.capturedByDark : [];
+    const nextBoard = applyMove(baseBoard, optimisticMove.move);
+    const capturedPieces = getMoveCapturedPieces(optimisticMove.move);
+    const nextCapturedByLight =
+      optimisticMove.move.piece.side === 'light' && capturedPieces.length > 0
+        ? [...prevCapturedByLight, ...capturedPieces].sort(
+            (a, b) => PIECE_VALUES[b.type] - PIECE_VALUES[a.type]
+          )
+        : prevCapturedByLight;
+    const nextCapturedByDark =
+      optimisticMove.move.piece.side === 'dark' && capturedPieces.length > 0
+        ? [...prevCapturedByDark, ...capturedPieces].sort(
+            (a, b) => PIECE_VALUES[b.type] - PIECE_VALUES[a.type]
+          )
+        : prevCapturedByDark;
+
+    return [
+      ...history,
+      {
+        move: optimisticMove.move,
+        notation: formatMoveNotation(optimisticMove.move),
+        boardAfter: nextBoard,
+        capturedByLight: nextCapturedByLight,
+        capturedByDark: nextCapturedByDark,
+      },
+    ];
+  }, [gameMode, history, initialBoard, optimisticMove]);
+
+  const hasActiveOptimisticMove = effectiveHistory.length > history.length;
+  const effectiveViewIndex = hasActiveOptimisticMove ? effectiveHistory.length - 1 : viewIndex;
+
+  const liveRecord =
+    effectiveHistory.length > 0 ? effectiveHistory[effectiveHistory.length - 1] : null;
   const liveBoard = liveRecord ? liveRecord.boardAfter : initialBoard;
 
-  const displayedRecord = viewIndex >= 0 && viewIndex < history.length ? history[viewIndex] : null;
+  const displayedRecord =
+    effectiveViewIndex >= 0 && effectiveViewIndex < effectiveHistory.length
+      ? effectiveHistory[effectiveViewIndex]
+      : null;
   const displayedBoard = displayedRecord ? displayedRecord.boardAfter : initialBoard;
   const displayedLastMove = displayedRecord ? displayedRecord.move : null;
 
-  const isViewingLive = viewIndex === history.length - 1;
+  const isViewingLive = hasActiveOptimisticMove || viewIndex === history.length - 1;
   const isHumanTurn = gameMode === 'local' || turn === playerSide;
   const canInteract =
     workspaceView === 'play' &&
@@ -666,6 +908,7 @@ export default function App() {
     isViewingLive &&
     isHumanTurn &&
     !isBotThinking &&
+    !isSubmittingRankedMove &&
     !pendingPromotion;
 
   const legalMovesForSelected = useMemo(() => {
@@ -673,7 +916,7 @@ export default function App() {
     const p = liveBoard[selected.row]?.[selected.col];
     if (!p || p.side !== turn) return [];
     return getMovesForPiece(liveBoard, selected, true, history);
-  }, [selected, canInteract, liveBoard, turn]);
+  }, [selected, canInteract, liveBoard, turn, history]);
 
   const finishMatch = useCallback(
     (
@@ -781,15 +1024,54 @@ export default function App() {
       if (!curSession || !rankedMatchId || rankedMoveBusyRef.current) {
         return;
       }
+      const baseMoveCount = historyRef.current.length;
+      const anchor = turnAnchorRef.current;
+      const observedElapsedMs =
+        anchor && anchor.roomId === rankedMatchId && anchor.moveCount === baseMoveCount
+          ? Math.max(0, Date.now() - anchor.localMs)
+          : undefined;
+
       rankedMoveBusyRef.current = true;
+      setIsSubmittingRankedMove(true);
+      setOptimisticMove({ move, baseMoveCount });
       setSelected(null);
       setPendingPromotion(null);
-      submitRankedMove(curSession, rankedMatchId, move, historyRef.current.length, false)
-        .catch(() => {
-          setRankedNotice('Could not submit move. Please try again.');
-        })
-        .finally(() => {
+      setRankedNotice(null);
+
+      // Play feedback immediately so Ranked moves feel snappy and never double-play on confirm
+      const capturedPieces = getMoveCapturedPieces(move);
+      if (move.promotion) soundFX.playPromote();
+      else if (capturedPieces.length > 0) soundFX.playCapture();
+      else soundFX.playMove();
+      lastPlayedMoveCountRef.current = baseMoveCount + 1;
+
+      submitRankedMove(
+        curSession,
+        rankedMatchId,
+        move,
+        baseMoveCount,
+        false,
+        observedElapsedMs
+      )
+        .then((res) => {
+          if (res.ok) {
+            // Keep optimistic piece visible until confirming onSnapshot updates history
+            return;
+          }
+          setOptimisticMove(null);
+          setIsSubmittingRankedMove(false);
           rankedMoveBusyRef.current = false;
+          if (res.reason === 'illegal') {
+            lastPlayedMoveCountRef.current = baseMoveCount;
+            setRankedNotice('That move is not legal right now. Board refreshed.');
+          }
+        })
+        .catch(() => {
+          setOptimisticMove(null);
+          setIsSubmittingRankedMove(false);
+          rankedMoveBusyRef.current = false;
+          lastPlayedMoveCountRef.current = baseMoveCount;
+          setRankedNotice('Could not submit move. Please try again.');
         });
     },
     [rankedMatchId]
@@ -799,10 +1081,9 @@ export default function App() {
     (move: Move) => {
       if (!canInteract) return;
 
-      const matchingPromos = legalMovesForSelected.filter(
+      const freshPieceMoves = getMovesForPiece(liveBoard, move.from, true, history);
+      const matchingPromos = freshPieceMoves.filter(
         (m) =>
-          m.from.row === move.from.row &&
-          m.from.col === move.from.col &&
           m.to.row === move.to.row &&
           m.to.col === move.to.col &&
           m.promotion
@@ -833,7 +1114,7 @@ export default function App() {
         commitMove(move);
       }
     },
-    [canInteract, commitMove, gameMode, legalMovesForSelected, sendRankedMove]
+    [canInteract, commitMove, gameMode, history, liveBoard, sendRankedMove]
   );
 
   const handlePromotionSelect = (promoType: PromotionType) => {
@@ -907,12 +1188,14 @@ export default function App() {
     workspaceView,
   ]);
 
-  // Live Ranked 5-Minute Clock Display & Timeout Enforcement
+  // Live Ranked 5-Minute Clock Display & Timeout Enforcement (anchored locally to avoid clock skew)
   useEffect(() => {
     if (gameMode !== 'ranked' || rankedClockState === null || gameResult !== null) return;
     const syncClock = () => {
       const now = Date.now();
-      const elapsed = Math.max(0, now - rankedClockState.turnStartedAt);
+      const anchor = turnAnchorRef.current;
+      const startLocalMs = anchor ? anchor.localMs : rankedClockState.turnStartedAt;
+      const elapsed = Math.max(0, now - startLocalMs);
       const curLightMs =
         rankedClockState.activeTurn === 'light'
           ? Math.max(0, rankedClockState.lightTimeMs - elapsed)
@@ -926,10 +1209,16 @@ export default function App() {
 
       const activeMs = rankedClockState.activeTurn === 'light' ? curLightMs : curDarkMs;
       if (activeMs <= 0 && rankedMatchIdRef.current && playerSessionRef.current) {
-        const expKey = `${rankedMatchIdRef.current}:${rankedClockState.turnStartedAt}`;
+        const expectedMoveCount = anchor ? anchor.moveCount : historyRef.current.length;
+        const expKey = `${rankedMatchIdRef.current}:${expectedMoveCount}:${rankedClockState.activeTurn}`;
         if (expirySentKeyRef.current !== expKey) {
           expirySentKeyRef.current = expKey;
-          expireRankedRoomIfNeeded(playerSessionRef.current, rankedMatchIdRef.current).catch(() => {});
+          expireRankedRoomIfNeeded(
+            playerSessionRef.current,
+            rankedMatchIdRef.current,
+            elapsed,
+            expectedMoveCount
+          ).catch(() => {});
         }
       }
     };
@@ -1005,7 +1294,14 @@ export default function App() {
       setRankedMatchId(null);
       rankedMatchIdRef.current = null;
       enteredRoomIdRef.current = null;
+      pairedRoomIdRef.current = null;
+      turnAnchorRef.current = null;
+      lastPlayedMoveCountRef.current = -1;
       botMoveKeyRef.current = null;
+      expirySentKeyRef.current = null;
+      rankedMoveBusyRef.current = false;
+      setOptimisticMove(null);
+      setIsSubmittingRankedMove(false);
       setRankedClockState(null);
       setAfkDeadlineAt(null);
       setPlayerSidePref(opts.sidePref);
@@ -1052,7 +1348,10 @@ export default function App() {
           setRankedQueueState((prev) => ({ ...prev, inQueue: false, botFallbackAt: null }));
           setRankedMatchId(res.roomId);
           rankedMatchIdRef.current = res.roomId;
-          leaveRankedQueue(playerSession).catch(() => {});
+          if (pairedRoomIdRef.current !== res.roomId) {
+            pairedRoomIdRef.current = res.roomId;
+            leaveRankedQueue(playerSession).catch(() => {});
+          }
         } else {
           setRankedQueueState((prev) => ({
             ...prev,
@@ -1420,6 +1719,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setWorkspaceView('social')}
+              className={`hover:text-[#f1efe9] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceView === 'social' || workspaceView === 'spectate'
+                  ? 'text-[#f1efe9] underline underline-offset-4 decoration-[#81b64c]'
+                  : ''
+              }`}
+            >
+              Friends
+            </button>
+            <button
+              type="button"
               onClick={() => setWorkspaceView('openings')}
               className={`hover:text-[#f1efe9] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 workspaceView === 'openings'
@@ -1550,6 +1860,35 @@ export default function App() {
               setActiveTab('moves');
             }}
           />
+        ) : workspaceView === 'social' ? (
+          <FriendsAndLive
+            playerSession={playerSession}
+            friendships={friendships}
+            activeRooms={activeRooms}
+            onWatchRoom={handleWatchRoom}
+            onOpenSignIn={() => setShowAuthModal(true)}
+            onBackToPlay={() => {
+              setWorkspaceView('play');
+              setActiveTab('moves');
+            }}
+          />
+        ) : workspaceView === 'spectate' ? (
+          <SpectatorView
+            room={spectateRoom}
+            boardTheme={BOARD_THEMES[boardThemeId]}
+            openings={allRecognitionOpenings}
+            flipped={flipped}
+            onToggleFlip={() => setFlipped((f) => !f)}
+            onReviewMatch={(match) => {
+              setActiveReviewMatch(match);
+              setWorkspaceView('review');
+            }}
+            onBack={() => {
+              setSpectateRoomId(null);
+              setSpectateRoom(null);
+              setWorkspaceView('social');
+            }}
+          />
         ) : workspaceView === 'review' ? (
           <MatchReview
             savedMatches={savedMatches}
@@ -1624,6 +1963,7 @@ export default function App() {
               selected={selected}
               legalMovesForSelected={legalMovesForSelected}
               lastMove={displayedLastMove}
+              history={isViewingLive ? effectiveHistory : undefined}
               hintMove={isViewingLive ? hintMove : null}
               onSelectSquare={(coord) => {
                 setHintMove(null);
@@ -1671,22 +2011,38 @@ export default function App() {
               setRankedMatchId(null);
               rankedMatchIdRef.current = null;
               enteredRoomIdRef.current = null;
+              pairedRoomIdRef.current = null;
+              turnAnchorRef.current = null;
+              lastPlayedMoveCountRef.current = -1;
               botMoveKeyRef.current = null;
+              expirySentKeyRef.current = null;
+              rankedMoveBusyRef.current = false;
+              setOptimisticMove(null);
+              setIsSubmittingRankedMove(false);
               setPlayerSession(null);
             }}
             onJoinQueue={handleJoinRankedQueue}
             onLeaveQueue={handleLeaveRankedQueue}
             onBackToBoard={() => setWorkspaceView('play')}
+            friendKeys={friendKeys}
+            onQuickAddFriend={handleQuickAddFriend}
           />
         ) : (
           /* Puzzle Board Workspace */
           <div className="w-full max-w-[560px] flex flex-col">
             <div className="flex items-center justify-between gap-3 py-2 px-1">
               <div className="min-w-0">
-                <div className="flex items-center gap-2 text-xs text-[#9e9b93] tabular-nums">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#9e9b93] tabular-nums">
                   <span>Puzzle #{activePuzzleIndex + 1}</span>
                   <span aria-hidden="true">·</span>
                   <span>Rating {activePuzzle.rating}</span>
+                  <span
+                    className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                      PUZZLE_DIFFICULTY_META[getPuzzleDifficulty(activePuzzle)].bgClass
+                    } ${PUZZLE_DIFFICULTY_META[getPuzzleDifficulty(activePuzzle)].colorClass}`}
+                  >
+                    {PUZZLE_DIFFICULTY_META[getPuzzleDifficulty(activePuzzle)].label}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{activePuzzle.theme}</span>
                 </div>
